@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         海大教务 · API 选课助手
 // @namespace    https://jxgl.hainanu.edu.cn/
-// @version      2.3.0
-// @description  一键选课 + 离线课表编排（导入课表/已选课表→可视化选课→一周课表→导出）+ DeepSeek AI 排课
+// @version      2.4.0
+// @description  一键选课 + 离线课表编排 + DeepSeek AI 排课 + 网络抖动模拟 + 备选自动降级
 // @match        https://jxgl.hainanu.edu.cn/*
 // @match        http://jxgl.hainanu.edu.cn/*
 // @run-at       document-idle
@@ -14,9 +14,11 @@
   const STORE_KEY = 'rxk_api_v1';
   const REC_KEY = 'rxk_api_recs_v1';
   const RECORDING_KEY = 'rxk_api_rec_v1';
-  const VER = '2.3.0';
+  const VER = '2.4.0';
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function jitterRand() { const j = Math.max(0, Math.min(3000, +state.jitter || 0)); return j ? Math.floor(Math.random() * (j + 1)) : 0; }
+  async function jitterSleep(ms) { await sleep(Math.max(0, +ms || 0) + jitterRand()); }
   function clip(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '…' : s; }
   function absUrl(u) { try { return new URL(u, location.href).href; } catch (e) { return String(u); } }
   function loadJson(storage, key) { try { return JSON.parse(storage.getItem(key) || 'null'); } catch (e) { return null; } }
@@ -120,7 +122,7 @@
 
   const state = Object.assign({
     template: null, listTemplate: null, pageParam: null, listKey: '',
-    interval: 700, retries: 2, maxPages: 30, dryRun: false,
+    interval: 700, retries: 2, maxPages: 30, jitter: 300, dryRun: false,
     autoAt: '12:00:00', autoRefresh: true,
     plan: null, rowCache: {},
     targetsText: DEFAULT_TARGETS.map(function (t) { return t.join(' '); }).join('\n')
@@ -426,34 +428,40 @@
     const out = [];
     const str = String(s || '');
     const dayMap = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7 };
-    const dayRe = /(?:星期|周)\s*([一二三四五六日天])/g;
-    const days = [];
-    let dm;
-    while ((dm = dayRe.exec(str))) days.push({ day: dayMap[dm[1]], s: dm.index, e: dm.index + dm[0].length });
     function weeksOf(t) {
       const set = new Set();
-      const wm = t.match(/(\d+(?:\s*[-~]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-~]\s*\d+)?)*)\s*周/);
-      if (wm) {
-        wm[1].split(',').forEach(function (p) {
-          const q = p.split(/[-~]/).map(function (x) { return +x.trim(); });
+      const re = /(\d+(?:\s*[-~～至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~～至]\s*\d+)?)*)\s*周/g;
+      let wm;
+      while ((wm = re.exec(t))) {
+        wm[1].split(/[,，、]/).forEach(function (p) {
+          const q = p.split(/[-~～至]/).map(function (x) { return +x.trim(); });
           const s0 = q[0], b0 = q[1] || q[0];
           for (let w = s0; w <= b0 && w <= 30; w++) set.add(w);
         });
       }
       return set;
     }
-    const globalWeeks = weeksOf(str);
-    for (let i = 0; i < days.length; i++) {
-      const from = i > 0 ? days[i - 1].e : 0;
-      const to = i + 1 < days.length ? days[i + 1].s : str.length;
-      const win = str.slice(from, days[i].s) + ' ' + str.slice(days[i].e, to);
-      let weeks = weeksOf(win);
-      if (!weeks.size) weeks = globalWeeks;
-      const pm = win.match(/(\d+)\s*(?:[-~]\s*(\d+))?\s*节/) || win.match(/(\d+)\s*[-~]\s*(\d+)/);
-      if (!pm) continue;
-      const p1 = +pm[1], p2 = pm[2] ? +pm[2] : p1;
-      out.push({ weeks: weeks, day: days[i].day, start: Math.min(p1, p2), end: Math.max(p1, p2) });
-    }
+    // 教务格式：每段形如“1-9,11-16周 星期四 5-6”，段与段之间用；分隔。
+    // 节次只在“星期X”之后出现，先按段切分，再取“星期X”到下一“星期”之间的数字，避免把周次当成节次。
+    str.split(/[;；\n]+/).forEach(function (seg) {
+      seg = seg.trim();
+      if (!seg) return;
+      const weeks = weeksOf(seg);
+      const dayRe = /(?:星期|周)\s*([一二三四五六日天])/g;
+      const days = [];
+      let dm;
+      while ((dm = dayRe.exec(seg))) days.push({ day: dayMap[dm[1]], s: dm.index, e: dm.index + dm[0].length });
+      days.forEach(function (d, i) {
+        const to = i + 1 < days.length ? days[i + 1].s : seg.length;
+        let t = seg.slice(d.e, to);
+        t = t.replace(/(\d+(?:\s*[-~～至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~～至]\s*\d+)?)*)\s*周/g, ' ');
+        t = t.replace(/第\s*/g, ' ').replace(/节/g, ' ').trim();
+        const pm = t.match(/(\d+)\s*(?:[-~～至]\s*(\d+))?/);
+        if (!pm) return;
+        const p1 = +pm[1], p2 = pm[2] ? +pm[2] : p1;
+        out.push({ weeks: weeks, day: d.day, start: Math.min(p1, p2), end: Math.max(p1, p2) });
+      });
+    });
     return out;
   }
 
@@ -544,13 +552,33 @@
     return null;
   }
 
-  function altCandidates(it) {
+  // 用户显式指定的备选（目标清单一行里的第 2 个及以后的 ID），排在同课程其他班之前
+  function explicitBackupRows(it) {
     const out = [];
+    (it.backups || []).forEach(function (id) {
+      if (!id || id === it.id) return;
+      if (it.tried && it.tried.indexOf(id) >= 0) return;
+      const r = getRow(id);
+      if (!r) return;
+      if (conflictsWithPlan(r, it)) return;
+      if (!out.some(function (x) { return x.id === r.id; })) out.push(r);
+    });
+    return out;
+  }
+
+  function isBackupId(it, id) {
+    return !!(it && it.backups && it.backups.indexOf(id) >= 0);
+  }
+
+  function altCandidates(it) {
+    const out = [], seen = {};
+    explicitBackupRows(it).forEach(function (r) { if (!seen[r.id]) { seen[r.id] = 1; out.push(r); } });
     matchedCandidates(it).forEach(function (r) {
       if (!r.id || r.id === it.id) return;
+      if (seen[r.id]) return;
       if (it.tried && it.tried.indexOf(r.id) >= 0) return;
       if (conflictsWithPlan(r, it)) return;
-      out.push(r);
+      seen[r.id] = 1; out.push(r);
     });
     return out;
   }
@@ -581,19 +609,24 @@
     const prev = {};
     (state.plan || []).forEach(function (p) { if (p && p.presetId) prev[p.presetId] = p; });
     let defs = DEFAULT_TARGETS;
+    const defBk = {};
     try {
       if (state.targetsText) {
         const custom = parseTargetsText(state.targetsText);
-        if (custom.length) defs = custom.map(function (t) { return [t.id, t.name]; });
+        if (custom.length) {
+          defs = custom.map(function (t) { defBk[t.id] = t.backups || []; return [t.id, t.name]; });
+        }
       }
     } catch (e) {}
     const plan = defs.map(function (d) {
       const presetId = d[0], label = d[1];
       const row = findPresetRow(presetId, label);
       const p = prev[presetId] || {};
+      const bks = (defBk[presetId] !== undefined) ? defBk[presetId] : (p.backups || []);
       return {
         id: row ? row.id : presetId, presetId: presetId, name: label,
         short: String(label).split(/\s+/)[0], kch: row ? row.kch : '',
+        backups: bks.filter(function (x) { return x && x !== presetId; }),
         status: p.status || '', msg: p.msg || '', done: !!p.done, tried: (p.tried || [])
       };
     });
@@ -633,7 +666,10 @@
       } else if (it.swapped) {
         st = '已换班'; cls = 'rxk-st-warn'; todo++;
       } else { todo++; }
-      const info = r ? esc(rowLabel(r)) : '<span style="color:#b45309">列表里没找到这个班，先点「① 自动准备」</span>';
+      let info = r ? esc(rowLabel(r)) : '<span style="color:#b45309">列表里没找到这个班，先点「① 自动准备」</span>';
+      if (it.backups && it.backups.length) {
+        info += '<br><span class="rxk-tip">备选：' + it.backups.map(function (bid) { const br = getRow(bid); return esc(br ? (rowLabel(br) + ' ' + bid) : bid); }).join('；') + '</span>';
+      }
       let sel = '<select class="rxk-alt" data-i="' + i + '"><option value="">换班…</option>';
       if (r) sel += '<option value="' + esc(r.id) + '">当前：' + esc(rowLabel(r)) + '</option>';
       matchedCandidates(it).forEach(function (c) {
@@ -684,7 +720,7 @@
       let tries = 0;
       while ((r.kind === 'error' || r.kind === 'unknown') && !state.abort && tries < Math.max(0, +state.retries || 0)) {
         tries++;
-        const wait = 1200 + 800 * tries + Math.max(0, +state.interval || 0);
+        const wait = 1200 + 800 * tries + Math.max(0, +state.interval || 0) + jitterRand();
         log('  ' + courseShort(it) + ' ' + (r.kind === 'error' ? '失败' : '结果未识别') + '，' + wait + 'ms 后重试 ' + tries + '/' + state.retries);
         await sleep(wait);
         try { r = await apiSelect(it.id); } catch (e) { r = { kind: 'error', msg: String(e) }; }
@@ -695,7 +731,7 @@
         if (alt) {
           const why = r.kind === 'full' ? '已满' : (r.kind === 'conflict' ? '时间冲突' : '失败');
           it.tried = (it.tried || []).concat([it.id]);
-          log('  ↪ ' + courseShort(it) + ' ' + why + ' → 自动换班：' + rowLabel(alt));
+          log('  ↪ ' + courseShort(it) + ' ' + why + ' → ' + (isBackupId(it, alt.id) ? '尝试备选' : '自动换班') + '：' + rowLabel(alt));
           it.id = alt.id; it.kch = alt.kch; it.swapped = true; it.status = ''; it.msg = '';
           saveRowCache(); saveState(); renderPlan();
           switches++;
@@ -733,7 +769,7 @@
         if (r.kind === 'login') { log('⚠ 登录失效：重新登录教务后，再点「② 一键选课」，已成功的会自动跳过'); break; }
       }
       saveRowCache(); saveState(); renderPlan(); renderAdvice();
-      await sleep(Math.max(150, +state.interval || 0));
+      await jitterSleep(Math.max(150, +state.interval || 0));
     }
     const remain = state.plan.filter(function (x) { return !x.done; }).length;
     state.lastCounts = { ok: okN, remain: remain, total: state.plan.length };
@@ -745,26 +781,23 @@
 
   // 从已经扫到的行里挑一个还没试过、时间不冲突的候选班
   function pickCandidate(it) {
-    const list = matchedCandidates(it);
-    for (let i = 0; i < list.length; i++) {
-      const r = list[i];
-      if (it.tried && it.tried.indexOf(r.id) >= 0) continue;
-      if (conflictsWithPlan(r, it)) continue;
-      return r;
-    }
-    return null;
+    const cur = getRow(it.id);
+    if (cur && !(it.tried && it.tried.indexOf(cur.id) >= 0) && !conflictsWithPlan(cur, it)) return cur;
+    const list = altCandidates(it);
+    return list.length ? list[0] : null;
   }
 
   // 对一个候选班立刻发选课请求：成功→done；失败→记入 tried，交给调用方继续换下一个班
   async function trySelectOnce(it, row) {
+    const isBk = isBackupId(it, row.id) && row.id !== it.presetId;
     it.id = row.id; it.kch = row.kch || it.kch; it.msg = '';
-    log('  → 匹配到：' + courseShort(it) + '  ' + rowLabel(row) + '（' + row.id + '），立即选课');
+    log('  → ' + (isBk ? '尝试备选：' : '匹配到：') + courseShort(it) + '  ' + rowLabel(row) + '（' + row.id + '），立即选课');
     let r;
     try { r = await apiSelect(row.id); } catch (e) { r = { kind: 'error', msg: String(e) }; }
     let tries = 0;
     while ((r.kind === 'error' || r.kind === 'unknown') && !state.abort && tries < Math.max(0, +state.retries || 0)) {
       tries++;
-      const wait = 1200 + 800 * tries + Math.max(0, +state.interval || 0);
+      const wait = 1200 + 800 * tries + Math.max(0, +state.interval || 0) + jitterRand();
       log('  ' + courseShort(it) + ' ' + (r.kind === 'error' ? '失败' : '结果未识别') + '，' + wait + 'ms 后重试 ' + tries + '/' + state.retries);
       await sleep(wait);
       try { r = await apiSelect(row.id); } catch (e) { r = { kind: 'error', msg: String(e) }; }
@@ -804,7 +837,7 @@
         renderStatus('匹配到「' + courseShort(it) + '」，正在选（' + (i + 1) + '/' + plan.length + '）…');
         const r = await trySelectOnce(it, row);
         guard++;
-        await sleep(Math.max(100, +state.interval || 0));
+        await jitterSleep(Math.max(100, +state.interval || 0));
         if (r.kind === 'login' || r.kind === 'abort') break;
       }
       if (!it.done) remain++;
@@ -897,6 +930,8 @@
     const headers = req.headers;
     const opt = { method: req.method, headers: headers, credentials: 'include', redirect: 'follow' };
     if (req.method !== 'GET') opt.body = req.body;
+    const jd = jitterRand();
+    if (jd > 0) { log('  ~ 网络抖动：等待 ' + jd + 'ms 后发送选课请求'); await sleep(jd); }
     H.sending++;
     let res = null, text = '';
     try {
@@ -912,12 +947,19 @@
     String(text || '').split(/\r?\n/).forEach(function (line) {
       line = line.trim();
       if (!line) return;
-      const m = line.match(ID_RE);
-      if (!m) return;
-      const id = m[0];
+      const ids = [];
+      const re = new RegExp(ID_RE.source, 'g');
+      let m;
+      while ((m = re.exec(line))) { if (ids.indexOf(m[0]) < 0) ids.push(m[0]); }
+      if (!ids.length) return;
+      const id = ids[0];
       if (seen.has(id)) return;
       seen.add(id);
-      out.push({ id: id, name: clip(line.replace(id, '').replace(/^[\s,，\t]+/, ''), 40) });
+      const backups = ids.slice(1).filter(function (x) { return x !== id; });
+      let name = line;
+      ids.forEach(function (x) { name = name.replace(x, ' '); });
+      name = name.replace(/^[\s,，;；\t]+/, '').replace(/\s+/g, ' ').trim();
+      out.push({ id: id, name: clip(name, 40), backups: backups });
     });
     return out;
   }
@@ -1681,7 +1723,7 @@
   // ======================= 课表编排 · UI（离线课表选择 / 周课表 / 导出） =======================
   const PK_KEY = 'rxk_api_planner_v1';
   const PK_ROWH = 48;
-  const pkState = { rows: [], selected: [], fileName: '', selName: '', importedAt: '', week: 'all', weekend: false, q: '', kcxz: '', loaded: false };
+  const pkState = { rows: [], selected: [], backups: {}, fileName: '', selName: '', importedAt: '', week: 'all', weekend: false, q: '', kcxz: '', loaded: false };
   let pkMaxWeekCache = { n: -1, v: 17 };
   let pkToastTimer = 0;
 
@@ -1696,15 +1738,32 @@
         pkState.importedAt = s.importedAt || '';
         pkState.week = (s.week === 'all' || s.week == null) ? 'all' : (+s.week || 'all');
         pkState.weekend = !!s.weekend;
+        pkState.backups = (s.backups && typeof s.backups === 'object' && !Array.isArray(s.backups)) ? s.backups : {};
       }
     } catch (e) {}
     pkState.loaded = true;
   }
+  function pkPruneBackups() {
+    const map = pkRowMap();
+    const keys = {};
+    pkState.selected.forEach(function (id) { const r = map[id]; if (r) keys[pkCourseKey(r)] = 1; });
+    const out = {};
+    Object.keys(pkState.backups || {}).forEach(function (k) {
+      if (!keys[k]) return;
+      const arr = (pkState.backups[k] || []).filter(function (id) {
+        const r = map[id];
+        return r && pkCourseKey(r) === k && pkState.selected.indexOf(id) < 0;
+      });
+      if (arr.length) out[k] = arr.slice(0, 3);
+    });
+    pkState.backups = out;
+  }
   function pkSave() {
     try {
+      pkPruneBackups();
       localStorage.setItem(PK_KEY, JSON.stringify({
-        rows: pkState.rows, selected: pkState.selected, fileName: pkState.fileName,
-        selName: pkState.selName,
+        rows: pkState.rows, selected: pkState.selected, backups: pkState.backups,
+        fileName: pkState.fileName, selName: pkState.selName,
         importedAt: pkState.importedAt, week: pkState.week, weekend: pkState.weekend
       }));
     } catch (e) {}
@@ -1796,6 +1855,11 @@
     '.pk-x{flex:none;border:1px solid #fecaca;background:#fff;color:#b91c1c;padding:2px 7px;border-radius:5px}',
     '.pk-cc2{font-size:11px;color:#334155;margin-top:2px;word-break:break-all}',
     '.pk-cc3{font-size:11px;color:#64748b;margin-top:2px;word-break:break-all}',
+    '.pk-bk{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px;font-size:11px}',
+    '.pk-bkt{color:#64748b}',
+    '.pk-chip{display:inline-flex;align-items:center;gap:2px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:9px;padding:0 4px 0 7px;font-size:10px;line-height:18px;max-width:100%}',
+    '.pk-bx{border:0;background:transparent;color:#b45309;cursor:pointer;font-size:10px;padding:0 2px}',
+    '.pk-addbk{flex:1;min-width:120px;font-size:11px;padding:1px 2px}',
     '.pk-warn{font-size:11px;color:#b91c1c;background:#fee2e2;border:1px solid #fecaca;border-radius:6px;padding:5px 7px;margin-bottom:6px}',
     '#pk-tt{flex:1;overflow:auto;min-height:0;border:1px solid #dbe3ee;border-radius:8px;background:#fff}',
     '.pk-tt-head{display:flex;position:sticky;top:0;z-index:3;background:#f1f5f9;border-bottom:1px solid #cbd5e1}',
@@ -1959,8 +2023,14 @@
       }
     });
     document.getElementById('pk-sel').addEventListener('click', function (ev) {
+      const tb = ev.target && ev.target.closest ? ev.target.closest('[data-rmbk]') : null;
+      if (tb) { pkRemoveBackup(tb.getAttribute('data-key'), tb.getAttribute('data-rmbk')); return; }
       const t = ev.target && ev.target.closest ? ev.target.closest('[data-rm]') : null;
       if (t) pkRemove(t.getAttribute('data-rm'));
+    });
+    document.getElementById('pk-sel').addEventListener('change', function (ev) {
+      const s = ev.target && ev.target.closest ? ev.target.closest('.pk-addbk') : null;
+      if (s && s.value) pkAddBackup(s.getAttribute('data-key'), s.value);
     });
   }
 
@@ -1979,9 +2049,26 @@
         }
       });
       pkState.selected.push(id);
+      if (pkState.backups[wantKey]) {
+        pkState.backups[wantKey] = pkState.backups[wantKey].filter(function (x) { return x !== id; });
+      }
     }
     pkSave();
     pkRenderAll();
+  }
+  function pkAddBackup(key, id) {
+    const row = pkRowMap()[id];
+    if (!row || pkCourseKey(row) !== key) return;
+    if (pkState.selected.indexOf(id) >= 0) return;
+    const arr = (pkState.backups[key] || []).filter(function (x) { return x !== id; });
+    arr.push(id);
+    pkState.backups[key] = arr.slice(0, 3);
+    pkSave(); pkRenderAll();
+  }
+  function pkRemoveBackup(key, id) {
+    const arr = (pkState.backups[key] || []).filter(function (x) { return x !== id; });
+    if (arr.length) pkState.backups[key] = arr; else delete pkState.backups[key];
+    pkSave(); pkRenderAll();
   }
   function pkRemove(id) {
     const idx = pkState.selected.indexOf(id);
@@ -1992,6 +2079,7 @@
   }
   function pkClear() {
     pkState.selected = [];
+    pkState.backups = {};
     pkSave();
     pkRenderAll();
     pkToast('已清空方案');
@@ -2102,6 +2190,20 @@
       html += '<div class="pk-cc2">' + esc(r.js || '') + (r.fzmc ? ' · ' + esc(r.fzmc) : '') + '</div>';
       html += '<div class="pk-cc2">' + esc(r.sksj || '') + '</div>';
       html += '<div class="pk-cc3">' + esc(r.skdd || '') + ' · ' + esc(r.xf || '') + ' 学分' + (r.khfs ? ' · ' + esc(r.khfs) : '') + '</div>';
+      const bkKey = pkCourseKey(r), rowMapNow = pkRowMap();
+      const bkIds = (pkState.backups[bkKey] || []).filter(function (x) { return x !== r.id && rowMapNow[x]; });
+      html += '<div class="pk-bk"><span class="pk-bkt">备选：</span>';
+      bkIds.forEach(function (bid) {
+        const br = rowMapNow[bid];
+        html += '<span class="pk-chip" title="' + esc(br.sksj || '') + '">' + esc((br.fzmc || '') + (br.js ? ' ' + br.js : '')) + '<button class="pk-bx" data-rmbk="' + esc(bid) + '" data-key="' + esc(bkKey) + '" title="去掉备选">✕</button></span>';
+      });
+      const bkCand = pkState.rows.filter(function (x) { return pkCourseKey(x) === bkKey && x.id !== r.id && pkState.selected.indexOf(x.id) < 0 && bkIds.indexOf(x.id) < 0; });
+      if (bkIds.length < 3 && bkCand.length) {
+        html += '<select class="pk-addbk" data-key="' + esc(bkKey) + '"><option value="">＋ 添加备选…</option>';
+        bkCand.slice(0, 20).forEach(function (x) { html += '<option value="' + esc(x.id) + '">' + esc(clip((x.sksj || '') + (x.js ? ' ' + x.js : '') + (x.fzmc ? ' · ' + x.fzmc : ''), 46)) + '</option>'; });
+        html += '</select>';
+      }
+      html += '</div>';
       html += '</div>';
     });
     box.innerHTML = html;
@@ -2469,7 +2571,10 @@
   function pkApplyTargets() {
     const sel = pkSelRows();
     if (!sel.length) { pkToast('还没选课：先从左边把课程「加入」'); return; }
-    const lines = sel.map(function (r) { return [r.id, r.kcmc, r.fzmc, r.js].filter(Boolean).join(' '); });
+    const lines = sel.map(function (r) {
+      const bk = (pkState.backups[pkCourseKey(r)] || []).filter(function (x) { return x !== r.id; });
+      return [r.id].concat(bk).concat([r.kcmc, r.fzmc, r.js]).filter(Boolean).join(' ');
+    });
     state.targetsText = lines.join('\n');
     try { saveState(); } catch (e) {}
     const ta = document.getElementById('rxk-api-targets');
@@ -2869,9 +2974,9 @@
     return {
       open: pkOpen, close: pkClose, importText: pkImportText, importFile: pkImportFile,
       importSelectedText: pkImportSelectedText, importSelectedFile: pkImportSelectedFile,
-      getState: function () { return { rows: pkState.rows.length, selected: pkState.selected.slice(), week: pkState.week, weekend: pkState.weekend, fileName: pkState.fileName, selName: pkState.selName }; },
+      getState: function () { return { rows: pkState.rows.length, selected: pkState.selected.slice(), backups: JSON.parse(JSON.stringify(pkState.backups || {})), week: pkState.week, weekend: pkState.weekend, fileName: pkState.fileName, selName: pkState.selName }; },
       getSelectedRows: function () { return pkSelRows(); },
-      toggle: pkToggle, remove: pkRemove, clear: pkClear,
+      toggle: pkToggle, remove: pkRemove, clear: pkClear, addBackup: pkAddBackup, removeBackup: pkRemoveBackup,
       exportSel: pkExportSel, exportWeek: pkExportWeek, applyTargets: pkApplyTargets,
       setWeek: function (w) { pkState.week = (w === 'all' ? 'all' : (+w || 'all')); pkSave(); pkRenderTt(); },
       setWeekend: function (b) { pkState.weekend = !!b; pkSave(); pkRenderTt(); },
@@ -2906,7 +3011,7 @@
     window.__rxkAPI = window.__rxkAPI || {};
     window.__rxkAPI.push = recordRequest;
     window.__rxkAPI.getState = function () {
-      return { template: state.template, listTemplate: state.listTemplate, pageParam: state.pageParam, busy: state.busy, lastCounts: state.lastCounts, recs: H.recs.length, recording: H.recording, targetText: state.targetsText };
+      return { template: state.template, listTemplate: state.listTemplate, pageParam: state.pageParam, busy: state.busy, lastCounts: state.lastCounts, recs: H.recs.length, recording: H.recording, targetText: state.targetsText, jitter: state.jitter, plan: state.plan };
     };
     window.__rxkAPI.runBatch = runBatch;
     window.__rxkAPI.crawlDom = crawlDom;
@@ -3013,6 +3118,9 @@
       '      翻页上限 <input type="number" id="rxk-api-maxp" min="1" max="200">',
       '    </div>',
       '    <div class="rxk-row">',
+      '      网络抖动 <input type="number" id="rxk-api-jitter" min="0" max="3000" step="50" style="width:64px"> ms（每次选课请求前随机等 0~N 毫秒，模拟网络抖动）',
+      '    </div>',
+      '    <div class="rxk-row">',
       '      定时 <input type="text" id="rxk-api-at" placeholder="12:00:00" style="width:74px">',
       '      <label class="rxk-chk"><input type="checkbox" id="rxk-api-refresh">到点先刷新</label>',
       '      <button id="rxk-api-arm">到点自动开始</button>',
@@ -3107,6 +3215,7 @@
       $('rxk-api-targets').value = t; state.targetsText = t; saveState(); log('已恢复默认清单（12 个）');
     };
     $('rxk-api-int').onchange = function () { state.interval = Math.min(5000, Math.max(0, +this.value || 0)); saveState(); };
+    $('rxk-api-jitter').onchange = function () { state.jitter = Math.min(3000, Math.max(0, +this.value || 0)); saveState(); };
     $('rxk-api-ret').onchange = function () { state.retries = Math.min(5, Math.max(0, +this.value || 0)); saveState(); };
     $('rxk-api-maxp').onchange = function () { state.maxPages = Math.min(200, Math.max(1, +this.value || 30)); saveState(); };
     $('rxk-api-scan').onclick = function () { if (state.busy) return log('任务进行中'); state.busy = true; crawlDom().catch(function (e) { log('扫描出错：' + e); }).then(function () { state.busy = false; }); };
@@ -3128,7 +3237,7 @@
     $('rxk-api-csv').onclick = function () { downloadCsv(); };
     $('rxk-api-diag').onclick = function () {
       const diag = JSON.stringify({
-        ver: VER, url: location.href, recording: H.recording,
+        ver: VER, url: location.href, recording: H.recording, jitter: state.jitter,
         template: state.template, listTemplate: state.listTemplate, pageParam: state.pageParam,
         recs: H.recs.map(function (r) { return { m: r.method, u: clip(r.url, 300), b: clip(r.body, 300), s: r.status, r: clip(r.resp, 300) }; })
       });
@@ -3154,6 +3263,7 @@
     };
     $('rxk-api-dry').checked = !!state.dryRun;
     $('rxk-api-int').value = state.interval;
+    $('rxk-api-jitter').value = state.jitter;
     $('rxk-api-ret').value = state.retries;
     $('rxk-api-maxp').value = state.maxPages;
     $('rxk-api-targets').value = state.targetsText || '';
