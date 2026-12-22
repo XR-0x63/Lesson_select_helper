@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         海大教务 · API 选课助手
 // @namespace    https://jxgl.hainanu.edu.cn/
-// @version      2.2.0
-// @description  一键选课（含离线课表编排：导入表格→可视化选课→一周课表→导出表格）
+// @version      2.3.0
+// @description  一键选课 + 离线课表编排（导入课表/已选课表→可视化选课→一周课表→导出）+ DeepSeek AI 排课
 // @match        https://jxgl.hainanu.edu.cn/*
 // @match        http://jxgl.hainanu.edu.cn/*
 // @run-at       document-idle
@@ -14,7 +14,7 @@
   const STORE_KEY = 'rxk_api_v1';
   const REC_KEY = 'rxk_api_recs_v1';
   const RECORDING_KEY = 'rxk_api_rec_v1';
-  const VER = '2.2.0';
+  const VER = '2.3.0';
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function clip(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '…' : s; }
@@ -104,16 +104,16 @@
 
   // ======================= 顶层状态 =======================
   const DEFAULT_TARGETS = [
-    ['202620272018315', '高等数学A1下 分组22 刘勇'],
-    ['202620272018727', '大学物理A（上） 分组02 卢岩'],
+    ['202620272018308', '高等数学A1下 分组15 符一平'],
+    ['202620272018836', '大学物理A（上） 分组04 卢岩'],
     ['202620272018187', '概率统计A1 分组02 林海婵'],
     ['202620272017599', '工程制图（理论） 分组03 饶小双'],
-    ['202620272017601', '工程制图（实验） 分组04 饶小双'],
+    ['202620272017605', '工程制图（实验） 分组06 饶小双'],
     ['202620272018595', '大学物理实验（上） 分组01 何金戈'],
     ['202620272017506', '大学英语2 海甸模块6 夏美丽'],
     ['202620272022172', '体育2 海甸6班男生 彭祚琼'],
-    ['202620272006825', '马克思主义经典著作选读 15班 王熙雯'],
-    ['202620272005969', '大学生思想文化素养 2026C 冯歌'],
+    ['202620272006827', '马克思主义经典著作选读 17班 王熙雯'],
+    ['202620272005801', '大学生思想文化素养 2026A 万隽'],
     ['202620272021936', '大学生生涯规划 分组09 翁浚溥'],
     ['202620272022881', '劳动教育实践2 清洁绿化及保洁']
   ];
@@ -1331,36 +1331,31 @@
     return list;
   }
 
+  // 时间解析：同时支持两种写法
+  //   A) 1-9,11-16周 星期四 5-6；8-16周 星期二 3-4
+  //   B) 周三9-11(1-3周) 周二9-11(1-15周)；第11周周五7-8
   function pkParseTime(str) {
     const out = [];
-    String(str || '').split(/[;；\n\r]+/).forEach(function (seg) {
-      seg = String(seg).trim();
-      if (!seg) return;
-      const wm = seg.match(/(\d[\d,，、\s\-~～至]*)\s*周\s*(?:[（(]\s*(单|双)\s*[）)])?/);
-      if (!wm) return;
-      const dm = seg.match(/星期([一二三四五六日天])|周([一二三四五六日天])/);
-      if (!dm) return;
-      const day = PK_DAY[dm[1] || dm[2]];
-      if (!day) return;
-      const weeks = pkParseWeekTokens(wm[1], wm[2] || '');
-      if (!weeks.length) return;
-      const rest = seg.slice((dm.index || 0) + dm[0].length);
-      let a = 0, b = 0;
-      const pm = rest.match(/(\d+)\s*[-~～至]\s*(\d+)/);
-      if (pm) { a = +pm[1]; b = +pm[2]; }
-      else {
-        const sm = rest.match(/\d+/);
-        if (!sm) return;
-        a = b = +sm[0];
-      }
+    let s = String(str || '').replace(/第\s*(?=\d)/g, '').replace(/星期/g, '周');
+    if (!s) return out;
+    const re = /(?:(\d[\d,，、\-~～至]*)\s*周\s*(?:[（(]\s*(单|双)\s*[）)])?\s*)?周([一二三四五六日天])\s*(\d+)\s*[-~～至]\s*(\d+)(?:\s*[（(]\s*(\d[\d,，、\-~～至]*)\s*周\s*[）)])?/g;
+    let m;
+    while ((m = re.exec(s))) {
+      const day = PK_DAY[m[3]];
+      if (!day) continue;
+      const wtxt = m[1] || m[6] || '';
+      const weeks = wtxt ? pkParseWeekTokens(wtxt, m[2] || '') : [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20];
+      if (!weeks.length) continue;
+      let a = +m[4], b = +m[5];
       if (b < a) { const t = a; a = b; b = t; }
-      if (a < 1 || b > 20) return;
+      if (a < 1 || b > 20) continue;
       const wset = {};
       weeks.forEach(function (w) { wset[w] = 1; });
-      out.push({ day: day, start: a, end: b, weeks: weeks, wset: wset, text: seg });
-    });
+      out.push({ day: day, start: a, end: b, weeks: weeks, wset: wset, text: m[0].trim() });
+    }
     return out;
   }
+
 
   // 把周次数组压缩成 "1-9,11-16周"
   function pkWeeksLabel(weeks) {
@@ -1653,12 +1648,40 @@
     }
     throw new Error('xlsx 里没找到含“课程名称 / 教学班ID”的工作表');
   }
+  // 返回所有工作表原始二维数组（给“导入已选课表”用，不要求带“课程名称”列）
+  async function pkXlsxRawSheets(ab) {
+    const ents = pkUnzip(ab);
+    const names = Object.keys(ents);
+    const sstName = names.filter(function (n) { return /sharedStrings\.xml$/i.test(n); })[0];
+    const shared = sstName ? pkParseSharedStrings(await pkEntryText(ab, ents[sstName])) : [];
+    const wbName = names.filter(function (n) { return /xl\/workbook\.xml$/i.test(n); })[0];
+    let sheets = [];
+    if (wbName) sheets = pkParseWorkbookSheets(await pkEntryText(ab, ents[wbName]));
+    const relName = names.filter(function (n) { return /xl\/_rels\/workbook\.xml\.rels$/i.test(n); })[0];
+    const rels = relName ? pkParseRels(await pkEntryText(ab, ents[relName])) : {};
+    if (!sheets.length) names.forEach(function (n) { if (/xl\/worksheets\/sheet\d+\.xml$/i.test(n)) sheets.push({ name: n, rid: '' }); });
+    const out = [];
+    for (let i = 0; i < sheets.length; i++) {
+      const s = sheets[i];
+      let path = rels[s.rid] || '';
+      if (!path && /^xl\//.test(s.name)) path = s.name;
+      if (!path) continue;
+      path = path.replace(/^\.?\//, '');
+      if (path.indexOf('xl/') !== 0) path = 'xl/' + path;
+      if (!ents[path]) continue;
+      const rows2d = pkParseSheetXml(await pkEntryText(ab, ents[path]), shared);
+      const hasCell = rows2d.some(function (r) { return (r || []).some(function (c) { return String(c == null ? '' : c).trim() !== ''; }); });
+      if (hasCell) out.push({ name: s.name, rows2d: rows2d });
+    }
+    return out;
+  }
+
   // ======================= 课表编排 · 纯逻辑结束 =======================
 
   // ======================= 课表编排 · UI（离线课表选择 / 周课表 / 导出） =======================
   const PK_KEY = 'rxk_api_planner_v1';
   const PK_ROWH = 48;
-  const pkState = { rows: [], selected: [], fileName: '', importedAt: '', week: 'all', weekend: false, q: '', kcxz: '', loaded: false };
+  const pkState = { rows: [], selected: [], fileName: '', selName: '', importedAt: '', week: 'all', weekend: false, q: '', kcxz: '', loaded: false };
   let pkMaxWeekCache = { n: -1, v: 17 };
   let pkToastTimer = 0;
 
@@ -1669,6 +1692,7 @@
         pkState.rows = s.rows;
         pkState.selected = Array.isArray(s.selected) ? s.selected.filter(function (id) { return typeof id === 'string'; }) : [];
         pkState.fileName = s.fileName || '';
+        pkState.selName = s.selName || '';
         pkState.importedAt = s.importedAt || '';
         pkState.week = (s.week === 'all' || s.week == null) ? 'all' : (+s.week || 'all');
         pkState.weekend = !!s.weekend;
@@ -1680,6 +1704,7 @@
     try {
       localStorage.setItem(PK_KEY, JSON.stringify({
         rows: pkState.rows, selected: pkState.selected, fileName: pkState.fileName,
+        selName: pkState.selName,
         importedAt: pkState.importedAt, week: pkState.week, weekend: pkState.weekend
       }));
     } catch (e) {}
@@ -1787,7 +1812,34 @@
     '.pk-ev span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.pk-ev i{display:block;font-style:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#475569}',
     '.pk-ev.pk-evc{border:2px solid #dc2626;box-shadow:0 0 0 1px #fecaca inset}',
-    '#pk-toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:2147483647;background:#0f172a;color:#fff;padding:8px 14px;border-radius:8px;font-size:12px;display:none;max-width:80vw;box-shadow:0 6px 20px rgba(0,0,0,.25)}'
+    '#pk-toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:2147483647;background:#0f172a;color:#fff;padding:8px 14px;border-radius:8px;font-size:12px;display:none;max-width:80vw;box-shadow:0 6px 20px rgba(0,0,0,.25)}',
+    '#pk-hbtns #pk-import-sel-btn{background:#0e7490;border-color:#0e7490;color:#fff;font-weight:700}',
+    '#pk-hbtns #pk-import-sel-btn:hover{background:#155e75}',
+    '#pk-hbtns #pk-ai-btn{background:#6d28d9;border-color:#6d28d9;color:#fff;font-weight:700}',
+    '#pk-hbtns #pk-ai-btn:hover{background:#5b21b6}',
+    '#pk-ai-modal{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:2147483647;display:none;align-items:center;justify-content:center}',
+    '.pk-ai-box{width:640px;max-width:94vw;max-height:88vh;background:#fff;border-radius:12px;box-shadow:0 18px 60px rgba(0,0,0,.35);display:flex;flex-direction:column;overflow:hidden}',
+    '.pk-ai-head{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:#0f172a;color:#f8fafc;font-size:14px}',
+    '.pk-ai-head button{background:#7f1d1d;border-color:#7f1d1d;color:#fff}',
+    '.pk-ai-body{padding:12px 14px;overflow:auto}',
+    '.pk-ai-l{display:block;font-weight:700;font-size:12px;margin:8px 0 4px;color:#0f172a}',
+    '.pk-ai-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}',
+    '#pk-ai-key{flex:1;min-width:200px}',
+    '#pk-ai-req{width:100%;font:12px/1.5 inherit;border:1px solid #cbd5e1;border-radius:6px;padding:6px 8px;resize:vertical;color:#1f2937;background:#fff}',
+    '.pk-ai-chks{gap:14px;margin-top:6px;font-size:12px}',
+    '.pk-ai-chks label{display:flex;gap:4px;align-items:center;cursor:pointer}',
+    '#pk-ai-run{background:#2563eb;border-color:#2563eb;color:#fff;font-weight:700;padding:7px 12px}',
+    '#pk-ai-run:disabled{opacity:.55}',
+    '#pk-ai-status{margin-top:8px;font-size:12px;color:#334155;white-space:pre-wrap}',
+    '#pk-ai-status.pk-ai-err{color:#b91c1c;font-weight:700}',
+    '#pk-ai-result{margin-top:8px;font-size:12px}',
+    '.pk-ai-res{background:#f8fafc;border:1px solid #dbe3ee;border-radius:8px;padding:8px;margin-top:6px}',
+    '.pk-ai-res b{color:#0f172a}',
+    '.pk-ai-chg{padding:3px 0;border-bottom:1px dashed #e2e8f0;word-break:break-all}',
+    '.pk-ai-chg:last-child{border-bottom:0}',
+    '.pk-ai-warn{background:#fff7e6;border:1px solid #f5d08a;border-radius:6px;padding:5px 7px;margin-top:6px;color:#5c3d00;word-break:break-all}',
+    '.pk-ai-bad{background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:5px 7px;margin-top:6px;color:#991b1b;word-break:break-all}',
+    '.pk-ai-notes{margin:4px 0 0 16px;padding:0}' 
   ].join('\n');
 
   function pkToast(msg) {
@@ -1814,6 +1866,9 @@
         '  <span id="pk-hbtns">',
         '    <button id="pk-import-btn">📥 导入课表 (xlsx/csv)</button>',
         '    <input type="file" id="pk-file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" style="display:none">',
+        '    <button id="pk-import-sel-btn" title="导入已经选好的课表（CSV/XLSX，按教学班ID识别，只替换“我的方案”并画出课表）">📌 导入已选课表</button>',
+        '    <input type="file" id="pk-sel-file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" style="display:none">',
+        '    <button id="pk-ai-btn" title="用 DeepSeek 按你的需求自动排课">🤖 AI 排课</button>',
         '    <button id="pk-apply">→ 应用到选课目标</button>',
         '    <button id="pk-exp-sel">⬇ 导出选课表</button>',
         '    <button id="pk-exp-week">⬇ 导出周课表</button>',
@@ -1824,7 +1879,7 @@
         '<div id="pk-body">',
         '  <section id="pk-left">',
         '    <div class="pk-bar"><input id="pk-q" placeholder="搜 课程名 / 课程编号 / 教师 / 分组"><select id="pk-kcxz"><option value="">全部性质</option><option value="必修">必修</option><option value="公选">公选</option></select></div>',
-        '    <div id="pk-hint" class="pk-tip">先点右上「📥 导入课表」，选 xlsx 或 csv。</div>',
+        '    <div id="pk-hint" class="pk-tip">先点右上「📥 导入课表」导入完整课表（xlsx/csv）；已有选好的课表就点「📌 导入已选课表」。</div>',
         '    <div id="pk-list"></div>',
         '  </section>',
         '  <section id="pk-mid">',
@@ -1850,7 +1905,12 @@
 
   function pkBind() {
     const w = document.getElementById('pk-wrap');
-    w.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') pkClose(); });
+    w.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'Escape') return;
+      const m = document.getElementById('pk-ai-modal');
+      if (m && m.style.display !== 'none') { pkAiClose(); return; }
+      pkClose();
+    });
     w.addEventListener('dragover', function (ev) { ev.preventDefault(); });
     w.addEventListener('drop', function (ev) {
       ev.preventDefault();
@@ -1863,6 +1923,13 @@
       if (f) pkImportFile(f);
       this.value = '';
     });
+    document.getElementById('pk-import-sel-btn').onclick = function () { document.getElementById('pk-sel-file').click(); };
+    document.getElementById('pk-sel-file').addEventListener('change', function () {
+      const f = this.files && this.files[0];
+      if (f) pkImportSelectedFile(f);
+      this.value = '';
+    });
+    document.getElementById('pk-ai-btn').onclick = function () { pkAiOpen(); };
     document.getElementById('pk-apply').onclick = function () { pkApplyTargets(); };
     document.getElementById('pk-exp-sel').onclick = function () { pkExportSel(); };
     document.getElementById('pk-exp-week').onclick = function () { pkExportWeek(); };
@@ -1940,6 +2007,7 @@
       const d = new Date(pkState.importedAt);
       if (!isNaN(d.getTime())) t += ' · ' + d.toLocaleString();
     }
+    if (pkState.selName) t += ' · 已选课表：' + pkState.selName;
     el.textContent = t;
   }
 
@@ -2124,6 +2192,8 @@
   function pkClose() {
     const w = document.getElementById('pk-wrap');
     if (w) w.style.display = 'none';
+    const m = document.getElementById('pk-ai-modal');
+    if (m) m.style.display = 'none';
   }
 
   function pkUseRows(rows, name) {
@@ -2166,12 +2236,189 @@
     return pkUseRows(parsed.rows, name || '');
   }
 
+  function pkLooksLikeSelectedCsv(text) {
+    const head = String(text || '').split(/\r?\n/).slice(0, 3).join('\n');
+    if (/分组\/教师|分组教师/.test(head)) return true;
+    const hasId = /教学班ID|教学班id|jx0404id/i.test(head);
+    const hasCatalogCols = /课程性质|上课教师|任课教师|分组名|开课单位|上课地点/.test(head);
+    return hasId && !hasCatalogCols;
+  }
+  function pkLooksLikeSelectedRows(rows2d) {
+    if (!Array.isArray(rows2d) || !rows2d.length) return false;
+    let head = '';
+    for (let i = 0; i < Math.min(rows2d.length, 8); i++) {
+      const hs = (rows2d[i] || []).map(pkNormHeader).join('|');
+      if (hs.indexOf('教学班id') >= 0 || hs.indexOf('jx0404id') >= 0) { head = hs; break; }
+    }
+    if (!head) return false;
+    if (head.indexOf('分组/教师') >= 0 || head.indexOf('分组教师') >= 0) return true;
+    return !/课程性质|上课教师|任课教师|分组名|开课单位|上课地点/.test(head);
+  }
+  function pkDecodeBytes(u8) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(u8); }
+    catch (e) { return new TextDecoder('gbk').decode(u8); }
+  }
+  function pkColIndex(head, keys) {
+    for (let k = 0; k < keys.length; k++) {
+      const key = pkNormHeader(keys[k]);
+      const exact = head.indexOf(key);
+      if (exact >= 0) return exact;
+    }
+    for (let k = 0; k < keys.length; k++) {
+      const key = pkNormHeader(keys[k]);
+      for (let i = 0; i < head.length; i++) if (head[i].indexOf(key) >= 0) return i;
+    }
+    return -1;
+  }
+  function pkSheetHasId(rows2d) {
+    for (let i = 0; i < Math.min((rows2d || []).length, 12); i++) {
+      const cells = rows2d[i] || [];
+      for (let j = 0; j < cells.length; j++) if (/20\d{13,19}/.test(String(cells[j] == null ? '' : cells[j]))) return true;
+    }
+    return false;
+  }
+
+  function pkImportSelectedIds(ids, name, synth, skipped) {
+    const map = pkRowMap();
+    (synth || []).forEach(function (row) { if (!map[row.id]) map[row.id] = row; });
+    const chosen = [], seenKey = {};
+    let dup = 0, noTime = 0;
+    (ids || []).forEach(function (id) {
+      const row = map[id];
+      if (!row) return;
+      const key = pkCourseKey(row);
+      if (seenKey[key]) { dup++; return; }
+      seenKey[key] = 1;
+      chosen.push(id);
+      if (!pkParseTime(row.sksj).length) noTime++;
+    });
+    if (!chosen.length) { pkToast('已选课表里的教学班ID都不在当前课表里'); return { ok: false, error: '没有可用的教学班ID' }; }
+    if (chosen.length > 40) {
+      pkToast('识别到 ' + chosen.length + ' 个教学班，看起来像整份课表而不是“已选课表”；请改用「📥 导入课表」');
+      return { ok: false, error: '教学班太多' };
+    }
+    (synth || []).forEach(function (row) { if (!pkState.rows.some(function (x) { return x.id === row.id; })) pkState.rows.push(row); });
+    pkState.selected = chosen;
+    pkState.selName = name || '';
+    pkSave();
+    pkRenderAll();
+    let msg = '已导入已选课表：' + chosen.length + ' 个教学班';
+    if (synth && synth.length) msg += '（补入 ' + synth.length + ' 个目录外教学班）';
+    if (skipped && skipped.length) msg += '；跳过 ' + skipped.length + ' 行无教学班ID的（如手动项）';
+    if (dup) msg += '；忽略 ' + dup + ' 个同课程重复班';
+    if (noTime) msg += '；' + noTime + ' 个班无上课时间，课表里不显示';
+    pkToast(msg);
+    try { if (typeof log === 'function') log('课表编排：' + msg); } catch (e) {}
+    return { ok: true, count: chosen.length, added: synth ? synth.length : 0, skipped: skipped ? skipped.length : 0, dup: dup, noTime: noTime };
+  }
+
+  function pkImportSelectedRows(rows2d, name) {
+    if (!Array.isArray(rows2d) || !rows2d.length) { pkToast('已选课表是空的'); return { ok: false, error: '空表' }; }
+    let hi = -1, head = [], idCol = -1;
+    for (let i = 0; i < Math.min(rows2d.length, 8); i++) {
+      const hs = (rows2d[i] || []).map(pkNormHeader);
+      let c = -1;
+      for (let j = 0; j < hs.length; j++) {
+        if (hs[j].indexOf('jx0404id') >= 0 || hs[j].indexOf('教学班id') >= 0 || hs[j].indexOf('教学班编号') >= 0) { c = j; break; }
+      }
+      if (c >= 0) { hi = i; head = hs; idCol = c; break; }
+    }
+    if (hi < 0) {
+      const loose = [];
+      rows2d.forEach(function (row) {
+        (row || []).forEach(function (cell) {
+          const m = String(cell == null ? '' : cell).match(/(?:^|[^0-9])(20\d{13,19})(?:[^0-9]|$)/);
+          if (m && loose.indexOf(m[1]) < 0) loose.push(m[1]);
+        });
+      });
+      if (!loose.length) { pkToast('导入已选课表失败：没找到“教学班ID”'); return { ok: false, error: '没有教学班ID' }; }
+      return pkImportSelectedIds(loose, name, [], []);
+    }
+    const ci = {
+      kcmc: pkColIndex(head, ['课程名称', '课程名']),
+      kch: pkColIndex(head, ['课程编号', '课程代码']),
+      js: pkColIndex(head, ['上课教师', '任课教师']),
+      fj: pkColIndex(head, ['分组/教师', '分组教师']),
+      fzmc: pkColIndex(head, ['分组名']),
+      sksj: pkColIndex(head, ['上课时间']),
+      skdd: pkColIndex(head, ['上课地点']),
+      xf: pkColIndex(head, ['学分']),
+      kcxz: pkColIndex(head, ['课程性质']),
+      jx02: pkColIndex(head, ['jx02id', '教学班模块id'])
+    };
+    const map = pkRowMap();
+    const ids = [], synth = [], skipped = [];
+    for (let r = hi + 1; r < rows2d.length; r++) {
+      const cells = rows2d[r] || [];
+      const idCell = String(cells[idCol] == null ? '' : cells[idCol]);
+      const idm = idCell.match(/(?:^|[^0-9])(20\d{13,19})(?:[^0-9]|$)/);
+      if (!idm) {
+        const nm = ci.kcmc >= 0 ? String(cells[ci.kcmc] == null ? '' : cells[ci.kcmc]).trim() : '';
+        if (nm) skipped.push(nm);
+        continue;
+      }
+      const id = idm[1];
+      if (ids.indexOf(id) >= 0) continue;
+      ids.push(id);
+      if (!map[id]) {
+        const g = function (c) { return c >= 0 ? String(cells[c] == null ? '' : cells[c]).trim() : ''; };
+        let js = g(ci.js), fzmc = g(ci.fzmc);
+        const fj = g(ci.fj);
+        if (fj) {
+          const toks = fj.split(/\s+/).filter(Boolean);
+          if (toks.length >= 2) { if (!js) js = toks[toks.length - 1]; if (!fzmc) fzmc = toks.slice(0, -1).join(' '); }
+          else if (!fzmc) fzmc = fj;
+        }
+        const row = {
+          id: id, jx02: g(ci.jx02), kcmc: g(ci.kcmc) || '（未知课程）', kch: g(ci.kch), kcxz: g(ci.kcxz),
+          xf: g(ci.xf), js: js, fzmc: fzmc, sksj: g(ci.sksj), skdd: g(ci.skdd)
+        };
+        map[id] = row;
+        synth.push(row);
+      }
+    }
+    if (!ids.length) { pkToast('已选课表里没找到教学班ID'); return { ok: false, error: '没有教学班ID' }; }
+    return pkImportSelectedIds(ids, name, synth, skipped);
+  }
+
+  function pkImportSelectedText(text, name) {
+    let rows2d;
+    try { rows2d = parseCsv(String(text || '').replace(/^\uFEFF/, '')); }
+    catch (e) { pkToast('CSV 解析失败：' + (e && e.message ? e.message : e)); return { ok: false, error: String(e) }; }
+    return pkImportSelectedRows(rows2d, name || '');
+  }
+
+  async function pkImportSelectedFile(file) {
+    if (!file) return { ok: false, error: 'no file' };
+    const name = file.name || '已选课表';
+    try {
+      if (/\.xlsx$/i.test(name)) {
+        const ab = await file.arrayBuffer();
+        const sheets = await pkXlsxRawSheets(ab);
+        let pick = sheets.filter(function (s) { return pkLooksLikeSelectedRows(s.rows2d); })[0];
+        if (!pick) pick = sheets.filter(function (s) { return pkSheetHasId(s.rows2d); })[0];
+        if (!pick) { pkToast('已选课表 xlsx 里没找到“教学班ID”列'); return { ok: false, error: '没有教学班ID' }; }
+        return pkImportSelectedRows(pick.rows2d, name + (pick.name ? ' · ' + pick.name : ''));
+      }
+      const buf = await file.arrayBuffer();
+      return pkImportSelectedText(pkDecodeBytes(new Uint8Array(buf)), name);
+    } catch (e) {
+      pkToast('导入已选课表失败：' + (e && e.message ? e.message : e));
+      return { ok: false, error: String(e && e.message ? e.message : e) };
+    }
+  }
+
   async function pkImportFile(file) {
     if (!file) return;
     const name = file.name || '课表';
     try {
       if (/\.xlsx$/i.test(name)) {
         const ab = await file.arrayBuffer();
+        try {
+          const sheets = await pkXlsxRawSheets(ab);
+          const pick = sheets.filter(function (s) { return pkLooksLikeSelectedRows(s.rows2d); })[0];
+          if (pick) { pkImportSelectedRows(pick.rows2d, name + (pick.name ? ' · ' + pick.name : '')); return; }
+        } catch (e) {}
         const parsed = await pkParseXlsx(ab);
         if (parsed && parsed.rows && parsed.rows.length) {
           pkUseRows(parsed.rows, name + (parsed.sheet ? ' · ' + parsed.sheet : ''));
@@ -2180,16 +2427,15 @@
         pkToast('xlsx 里没解析出课程');
       } else {
         const buf = await file.arrayBuffer();
-        const u8 = new Uint8Array(buf);
-        let text = '';
-        try { text = new TextDecoder('utf-8', { fatal: true }).decode(u8); }
-        catch (e) { text = new TextDecoder('gbk').decode(u8); }
+        const text = pkDecodeBytes(new Uint8Array(buf));
+        if (pkLooksLikeSelectedCsv(text)) { pkImportSelectedText(text, name); return; }
         pkImportText(text, name);
       }
     } catch (e) {
       pkToast('导入失败：' + (e && e.message ? e.message : e));
     }
   }
+
 
   function pkStamp() {
     const d = new Date();
@@ -2232,17 +2478,419 @@
     try { if (typeof log === 'function') log('课表编排：已把 ' + sel.length + ' 门课写入选课目标'); } catch (e) {}
   }
 
+  // ======================= AI 排课（DeepSeek） =======================
+  const AI_KEY = 'rxk_api_ai_v1';
+  const AI_URL = 'https://api.deepseek.com/chat/completions';
+  const pkAiCfg = { key: '', model: 'deepseek-chat', req: '', noearly: true, nolate: false, noweekend: true };
+  const pkAi = { running: false, abort: null, undo: null };
+
+  function pkAiEl(id) { return document.getElementById(id); }
+
+  function pkAiLoad() {
+    try {
+      const c = JSON.parse(localStorage.getItem(AI_KEY) || 'null');
+      if (c && typeof c === 'object') {
+        if (typeof c.key === 'string') pkAiCfg.key = c.key;
+        if (c.model === 'deepseek-chat' || c.model === 'deepseek-reasoner') pkAiCfg.model = c.model;
+        if (typeof c.req === 'string') pkAiCfg.req = c.req;
+        pkAiCfg.noearly = !!c.noearly;
+        pkAiCfg.nolate = !!c.nolate;
+        pkAiCfg.noweekend = !!c.noweekend;
+      }
+    } catch (e) {}
+  }
+  function pkAiSave() { try { localStorage.setItem(AI_KEY, JSON.stringify(pkAiCfg)); } catch (e) {} }
+
+  function pkAiCatalogText() {
+    return pkState.rows.map(function (r) {
+      return [r.id, r.kch || '', r.kcmc || '', r.js || '', r.fzmc || '', r.sksj || '', r.xf || '', r.kcxz || ''].join('|');
+    }).join('\n');
+  }
+
+  function pkAiPrompt(req) {
+    const sel = pkSelRows();
+    const planLines = sel.length ? sel.map(function (r) {
+      return [r.kcmc || '', [r.js || '', r.fzmc || ''].filter(Boolean).join(' '), r.sksj || '', r.id].join('|');
+    }).join('\n') : '（当前方案为空）';
+    const hard = [];
+    if (pkAiCfg.noearly) hard.push('- 不上早课：不能有从第 1-2 节开始的时间段');
+    if (pkAiCfg.nolate) hard.push('- 不上晚课：不能有第 9 节及以后开始的时间段');
+    if (pkAiCfg.noweekend) hard.push('- 不排周末：不能有周六、周日的时间段');
+    const sys = [
+      '你是“海大选课助手”的排课 AI。用户会给你需求、硬约束、当前方案（课程名|教师 分组|上课时间|教学班ID）、可选教学班表（教学班ID|课程编号|课程名称|教师|分组|上课时间|学分|性质）。',
+      '请从表中选出一套满足需求的课表。只输出一个 JSON 对象，不要 markdown 代码块，不要任何解释文字：',
+      '{"summary":"一句话说明改动","picks":[{"id":"教学班ID","reason":"20字内理由"}],"remove":["要移除的课程名称或课程编号"],"notes":["提醒/取舍"]}',
+      '规则：',
+      '1) picks 里的 id 必须逐字来自教学班表，禁止编造；每门课只选一个教学班；工程制图（理论）与工程制图（课内实验）算两门（课程名称含“实验”的算实验类），可各选一个。',
+      '2) 时间写法如“1-9,11-16周 星期四 5-6”表示第1-9和第11-16周的周四第5-6节；“9-11”表示第9到第11节连上3节。同一教学班的所有时间段都要满足约束；冲突 = 同一天、节次有重叠、且至少有一周重叠。',
+      '3) 当前方案里的课程默认全部保留：没被 remove 的每门课都要在 picks 里给出一个教学班；只有用户明确要求去掉才写进 remove；只有用户明确要求增加/更换的课程才新增。',
+      '4) 必须满足【硬约束】。',
+      '5) 满足硬约束后，优先：上课天数少、连堂少、空档少、时间规律；用户没点名的课程优先保留当前方案的教学班。',
+      '6) remove 里填课程编号（首选）或课程名称（如“体育2”）；notes 写需要学生手动确认的事项。'
+    ].join('\n');
+    const user = [
+      '【学生需求】' + (req || '保持当前方案的课程，只调整教学班，让时间安排尽量舒服'),
+      '',
+      '【硬约束】' + (hard.length ? '\n' + hard.join('\n') : '（无额外硬约束）'),
+      '',
+      '【当前方案（' + sel.length + ' 条）】',
+      planLines,
+      '',
+      '【可选教学班表（共 ' + pkState.rows.length + ' 条）】',
+      '教学班ID|课程编号|课程名称|教师|分组|上课时间|学分|性质',
+      pkAiCatalogText()
+    ].join('\n');
+    return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  }
+
+  async function pkAiCall(messages, cfg, signal) {
+    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    let abortedByUser = false;
+    const onAbort = function () { abortedByUser = true; try { if (ctl) ctl.abort(); } catch (e) {} };
+    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort); }
+    const timer = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e) {} }, 180000);
+    let res;
+    try {
+      res = await fetch(AI_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + String(cfg.key || '').trim() },
+        body: JSON.stringify({ model: cfg.model, messages: messages, max_tokens: 4096, stream: false }),
+        signal: ctl ? ctl.signal : undefined
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      if (e && e.name === 'AbortError') throw new Error(abortedByUser ? '已取消请求' : '请求超时（180 秒），可重试或改用 deepseek-chat');
+      throw new Error('网络错误：' + (e && e.message ? e.message : e) + '（检查网络/代理）');
+    }
+    clearTimeout(timer);
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = '';
+      try { const j = JSON.parse(text); msg = (j.error && (j.error.message || j.error)) || ''; } catch (e) { msg = text.slice(0, 200); }
+      if (res.status === 401) throw new Error('API Key 无效或已失效（401）');
+      if (res.status === 402) throw new Error('DeepSeek 账户余额不足（402）');
+      if (res.status === 429) throw new Error('请求太频繁（429），稍等再试');
+      if (res.status === 400 && /context|length|tokens/i.test(msg)) throw new Error('课表太大，超出模型上下文：' + String(msg).slice(0, 120));
+      throw new Error('DeepSeek 返回 ' + res.status + '：' + String(msg || '未知错误').slice(0, 200));
+    }
+    let data;
+    try { data = JSON.parse(text); } catch (e) { throw new Error('返回不是 JSON：' + text.slice(0, 120)); }
+    const ch = data && data.choices && data.choices[0];
+    const content = ch && ch.message && (ch.message.content || '');
+    if (!content) throw new Error('DeepSeek 返回内容为空');
+    return content;
+  }
+
+  function pkAiParseContent(content) {
+    let s = String(content || '').trim();
+    s = s.replace(/^```[a-zA-Z]*\s*/m, '').replace(/```\s*$/m, '');
+    const a = s.indexOf('{'), b = s.lastIndexOf('}');
+    let obj = null;
+    if (a >= 0 && b > a) { try { obj = JSON.parse(s.slice(a, b + 1)); } catch (e) {} }
+    if (!obj) {
+      const ids = [];
+      const re = /"id"\s*:\s*"(\d{14,19})"/g;
+      let m;
+      while ((m = re.exec(s))) ids.push(m[1]);
+      if (!ids.length) {
+        const re2 = /(?:^|[^0-9])(20\d{13,19})(?:[^0-9]|$)/g;
+        while ((m = re2.exec(s))) ids.push(m[1]);
+      }
+      if (!ids.length) throw new Error('AI 返回的不是可解析的 JSON：' + s.slice(0, 100));
+      obj = { summary: '（AI 返回格式不规范，已从文本中提取 ID）', picks: ids.map(function (id) { return { id: id, reason: '' }; }), notes: [] };
+    }
+    const picks = Array.isArray(obj.picks) ? obj.picks : [];
+    const notes = Array.isArray(obj.notes) ? obj.notes.map(String) : [];
+    const remove = Array.isArray(obj.remove) ? obj.remove.map(String) : [];
+    return { summary: obj.summary ? String(obj.summary) : '', picks: picks, notes: notes, remove: remove };
+  }
+
+  function pkAiRowWhy(row) {
+    const ss = pkParseTime(row.sksj);
+    for (let i = 0; i < ss.length; i++) {
+      const s = ss[i];
+      if (pkAiCfg.noearly && s.start <= 2) return '早课';
+      if (pkAiCfg.nolate && s.start >= 9) return '晚课';
+      if (pkAiCfg.noweekend && s.day >= 6) return '周末';
+    }
+    return '';
+  }
+
+  function pkAiApply(parsed) {
+    const map = pkRowMap();
+    const prev = pkSelRows();
+    const prevIds = prev.map(function (r) { return r.id; });
+    const removed = {};
+    (parsed.remove || []).forEach(function (s) {
+      s = String(s || '').replace(/\s+/g, '');
+      if (!s) return;
+      prev.forEach(function (r) {
+        const nm = String(r.kcmc || '').replace(/\s+/g, '');
+        if ((r.kch && String(r.kch).toLowerCase() === s.toLowerCase()) || nm === s ||
+          (nm && s.length >= 2 && (nm.indexOf(s) >= 0 || s.indexOf(nm) >= 0))) removed[r.id] = 1;
+      });
+    });
+    const selected = [];
+    const takenKey = {};
+    prev.forEach(function (r) { if (!removed[r.id]) { selected.push(r); takenKey[pkCourseKey(r)] = r; } });
+    const invalid = [];
+    const changes = [];
+    prev.forEach(function (r) { if (removed[r.id]) changes.push({ type: '移除', kcmc: r.kcmc, from: r, to: null }); });
+    const seenPick = {};
+    (parsed.picks || []).forEach(function (p) {
+      const raw = String(p && p.id != null ? p.id : '');
+      const idm = raw.match(/20\d{13,19}/);
+      const id = idm ? idm[0] : '';
+      if (!id || !map[id]) { invalid.push(raw || '(空)'); return; }
+      if (seenPick[id]) return;
+      seenPick[id] = 1;
+      const row = map[id];
+      const key = pkCourseKey(row);
+      const old = takenKey[key];
+      const reason = p && p.reason ? String(p.reason) : '';
+      if (old && old.id !== id) {
+        const idx = selected.indexOf(old);
+        if (idx >= 0) selected[idx] = row; else selected.push(row);
+        changes.push({ type: '换班', kcmc: row.kcmc, from: old, to: row, reason: reason });
+      } else if (!old) {
+        selected.push(row);
+        changes.push({ type: '新增', kcmc: row.kcmc, from: null, to: row, reason: reason });
+      }
+      takenKey[key] = row;
+    });
+    const uniq = [], seenK = {};
+    selected.forEach(function (r) { const k = pkCourseKey(r); if (!seenK[k]) { seenK[k] = 1; uniq.push(r); } });
+    selected.length = 0;
+    selected.push.apply(selected, uniq);
+
+    const frozen = {}, unsolved = [], repaired = [];
+    for (let iter = 0; iter < 24; iter++) {
+      let target = null, why = '';
+      for (let i = 0; i < selected.length; i++) {
+        if (frozen[selected[i].id]) continue;
+        const w = pkAiRowWhy(selected[i]);
+        if (w) { target = selected[i]; why = w; break; }
+      }
+      if (!target) {
+        const tt = pkBuildTimetable(selected, 'all', true);
+        let cf = null;
+        for (let i = 0; i < tt.conflicts.length; i++) {
+          const c = tt.conflicts[i];
+          if (!frozen[c.a.row.id] || !frozen[c.b.row.id]) { cf = c; break; }
+        }
+        if (!cf) break;
+        target = !frozen[cf.a.row.id] ? cf.a.row : cf.b.row;
+        why = '冲突';
+      }
+      const key = pkCourseKey(target);
+      const others = selected.filter(function (r) { return r.id !== target.id; });
+      const cands = pkState.rows.filter(function (r) {
+        if (r.id === target.id || pkCourseKey(r) !== key) return false;
+        if (pkAiRowWhy(r)) return false;
+        return pkBuildTimetable(others.concat([r]), 'all', true).conflicts.length === 0;
+      });
+      cands.sort(function (a, b) { const x = pkFirstSlot(a), y = pkFirstSlot(b); return x[0] - y[0] || x[1] - y[1] || (a.id < b.id ? -1 : 1); });
+      if (!cands.length) { frozen[target.id] = 1; unsolved.push({ row: target, why: why }); continue; }
+      const alt = cands[0];
+      const idx = selected.indexOf(target);
+      selected[idx] = alt;
+      repaired.push({ kcmc: target.kcmc, why: why, from: target, to: alt });
+    }
+    const tt = pkBuildTimetable(selected, 'all', true);
+    return {
+      selected: selected, selectedIds: selected.map(function (r) { return r.id; }), prevIds: prevIds,
+      changes: changes, repaired: repaired, unsolved: unsolved, invalid: invalid,
+      summary: parsed.summary || '', notes: parsed.notes || [], conflicts: tt.conflicts.length
+    };
+  }
+
+  function pkAiCommit(res) {
+    pkAi.undo = res.prevIds.slice();
+    pkState.selected = res.selectedIds.slice();
+    pkSave();
+    pkRenderAll();
+    const u = pkAiEl('pk-ai-undo');
+    if (u) u.style.display = '';
+  }
+
+  function pkAiSetStatus(msg, isErr) {
+    const el = pkAiEl('pk-ai-status');
+    if (!el) return;
+    el.textContent = String(msg || '');
+    el.className = 'pk-tip' + (isErr ? ' pk-ai-err' : '');
+  }
+
+  function pkAiEnsureDom() {
+    if (pkAiEl('pk-ai-modal')) return;
+    const wrap = document.getElementById('pk-wrap');
+    if (!wrap) return;
+    const d = document.createElement('div');
+    d.id = 'pk-ai-modal';
+    d.innerHTML = [
+      '<div class="pk-ai-box">',
+      '  <div class="pk-ai-head"><b>🤖 AI 排课（DeepSeek）</b><button id="pk-ai-x">✕</button></div>',
+      '  <div class="pk-ai-body">',
+      '    <label class="pk-ai-l">DeepSeek API Key <span class="pk-tip">（只保存在本机浏览器；在 platform.deepseek.com 创建，形如 sk-…）</span></label>',
+      '    <div class="pk-ai-row"><input id="pk-ai-key" type="password" placeholder="sk-xxxxxxxxxxxxxxxx" autocomplete="off" spellcheck="false"><button id="pk-ai-eye" title="显示/隐藏">👁</button><button id="pk-ai-keyclear">清除 Key</button></div>',
+      '    <label class="pk-ai-l">模型</label>',
+      '    <div class="pk-ai-row"><select id="pk-ai-model"><option value="deepseek-chat">deepseek-chat（快，推荐）</option><option value="deepseek-reasoner">deepseek-reasoner（慢，推理更细）</option></select></div>',
+      '    <label class="pk-ai-l">你的需求</label>',
+      '    <textarea id="pk-ai-req" rows="3" placeholder="例如：数学要符一平老师的；不要早课；不要晚课；尽量少连堂；把英语换到周三下午"></textarea>',
+      '    <div class="pk-ai-row pk-ai-chks">',
+      '      <label><input type="checkbox" id="pk-ai-noearly"> 不上早课（第1-2节）</label>',
+      '      <label><input type="checkbox" id="pk-ai-nolate"> 不上晚课（第9节起）</label>',
+      '      <label><input type="checkbox" id="pk-ai-noweekend"> 不排周末</label>',
+      '    </div>',
+      '    <div class="pk-ai-row" style="margin-top:8px"><button id="pk-ai-run" class="pk-ai-go">🚀 AI 排课并应用到课表</button><button id="pk-ai-abort" style="display:none">⏹ 取消</button><button id="pk-ai-undo" style="display:none">↩ 撤销上次 AI 修改</button></div>',
+      '    <div id="pk-ai-status" class="pk-tip"></div>',
+      '    <div id="pk-ai-result"></div>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+    wrap.appendChild(d);
+    pkAiBind();
+  }
+
+  function pkAiBind() {
+    const on = function (id, ev, fn) { const el = pkAiEl(id); if (el) el.addEventListener(ev, fn); };
+    on('pk-ai-key', 'input', function () { pkAiCfg.key = this.value.trim(); pkAiSave(); });
+    on('pk-ai-eye', 'click', function () { const k = pkAiEl('pk-ai-key'); if (k) k.type = (k.type === 'password' ? 'text' : 'password'); });
+    on('pk-ai-keyclear', 'click', function () { const k = pkAiEl('pk-ai-key'); if (k) k.value = ''; pkAiCfg.key = ''; pkAiSave(); pkAiSetStatus('已清除本机保存的 Key'); });
+    on('pk-ai-model', 'change', function () { pkAiCfg.model = this.value; pkAiSave(); });
+    on('pk-ai-req', 'input', function () { pkAiCfg.req = this.value; pkAiSave(); });
+    on('pk-ai-noearly', 'change', function () { pkAiCfg.noearly = !!this.checked; pkAiSave(); });
+    on('pk-ai-nolate', 'change', function () { pkAiCfg.nolate = !!this.checked; pkAiSave(); });
+    on('pk-ai-noweekend', 'change', function () { pkAiCfg.noweekend = !!this.checked; pkAiSave(); });
+    on('pk-ai-x', 'click', function () { pkAiClose(); });
+    on('pk-ai-run', 'click', function () { pkAiRun(); });
+    on('pk-ai-abort', 'click', function () { if (pkAi.abort) { try { pkAi.abort.abort(); } catch (e) {} } });
+    on('pk-ai-undo', 'click', function () { pkAiUndo(); });
+    on('pk-ai-modal', 'click', function (ev) { if (ev.target === this) pkAiClose(); });
+  }
+
+  function pkAiOpen() {
+    pkAiEnsureDom();
+    pkAiLoad();
+    const k = pkAiEl('pk-ai-key'); if (k) k.value = pkAiCfg.key;
+    const m = pkAiEl('pk-ai-model'); if (m) m.value = pkAiCfg.model;
+    const r = pkAiEl('pk-ai-req'); if (r) r.value = pkAiCfg.req;
+    const c1 = pkAiEl('pk-ai-noearly'); if (c1) c1.checked = !!pkAiCfg.noearly;
+    const c2 = pkAiEl('pk-ai-nolate'); if (c2) c2.checked = !!pkAiCfg.nolate;
+    const c3 = pkAiEl('pk-ai-noweekend'); if (c3) c3.checked = !!pkAiCfg.noweekend;
+    const modal = pkAiEl('pk-ai-modal'); if (modal) modal.style.display = 'flex';
+    pkAiSetStatus(pkAiCfg.key ? 'Key 已保存在本机；填需求后点「🚀 AI 排课并应用到课表」。' : '还没有填 API Key。Key 只保存在本机浏览器，请求时只发给 DeepSeek。');
+  }
+
+  function pkAiClose() {
+    const modal = pkAiEl('pk-ai-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function pkAiUndo() {
+    if (!pkAi.undo) { pkAiSetStatus('没有可撤销的 AI 修改'); return; }
+    const map = pkRowMap();
+    pkState.selected = pkAi.undo.filter(function (id) { return !!map[id]; });
+    pkAi.undo = null;
+    pkSave();
+    pkRenderAll();
+    pkAiSetStatus('↩ 已撤销上次 AI 修改');
+    const u = pkAiEl('pk-ai-undo');
+    if (u) u.style.display = 'none';
+  }
+
+  function pkAiShowResult(res) {
+    const box = pkAiEl('pk-ai-result');
+    if (!box) return;
+    const esc2 = function (s) { return esc(String(s == null ? '' : s)); };
+    const desc = function (r) { return r ? (r.kcmc + ' · ' + (r.js || '') + (r.fzmc ? ' ' + r.fzmc : '') + ' · ' + (r.sksj || '')) : ''; };
+    const h = [];
+    h.push('<div class="pk-ai-res">');
+    if (res.summary) h.push('<div><b>AI 说明：</b>' + esc2(res.summary) + '</div>');
+    h.push('<div style="margin-top:4px"><b>改动（' + res.changes.length + ' 项）</b></div>');
+    if (!res.changes.length) h.push('<div class="pk-tip">AI 没有改动当前方案</div>');
+    res.changes.forEach(function (c) {
+      const ico = c.type === '换班' ? '🔁 换班' : (c.type === '新增' ? '➕ 新增' : '➖ 移除');
+      h.push('<div class="pk-ai-chg">' + ico + ' <b>' + esc2(c.kcmc) + '</b>：' + esc2(desc(c.from) || '（无）') + ' → ' + esc2(desc(c.to) || '（无）') + (c.reason ? '<br><span class="pk-tip">理由：' + esc2(c.reason) + '</span>' : '') + '</div>');
+    });
+    if (res.repaired.length) {
+      h.push('<div style="margin-top:6px"><b>本地自动修正（' + res.repaired.length + ' 项）</b></div>');
+      res.repaired.forEach(function (r) {
+        h.push('<div class="pk-ai-chg">🔧 <b>' + esc2(r.kcmc) + '</b>（' + esc2(r.why) + '）' + esc2(desc(r.from)) + ' → ' + esc2(desc(r.to)) + '</div>');
+      });
+    }
+    if (res.invalid.length) h.push('<div class="pk-ai-warn">⚠ AI 给出的 ' + res.invalid.length + ' 个教学班ID 不在课表里，已忽略：' + esc2(res.invalid.slice(0, 5).join('、')) + (res.invalid.length > 5 ? '…' : '') + '</div>');
+    res.unsolved.forEach(function (u) {
+      h.push('<div class="pk-ai-bad">⚠ 需要你手动处理：<b>' + esc2(u.row.kcmc) + '</b>（' + esc2(u.row.js || '') + ' ' + esc2(u.row.fzmc || '') + '）仍存在「' + esc2(u.why) + '」，表里找不到满足全部条件的其他教学班。</div>');
+    });
+    if (res.conflicts) h.push('<div class="pk-ai-bad">⚠ 仍有 ' + res.conflicts + ' 处时间冲突，请在右侧课表红框处手动换班或放宽条件。</div>');
+    if (res.notes && res.notes.length) {
+      h.push('<div style="margin-top:6px"><b>AI 提醒</b></div><ul class="pk-ai-notes">');
+      res.notes.forEach(function (n) { h.push('<li>' + esc2(n) + '</li>'); });
+      h.push('</ul>');
+    }
+    h.push('</div>');
+    box.innerHTML = h.join('');
+  }
+
+  async function pkAiRun() {
+    if (pkAi.running) return;
+    const keyEl = pkAiEl('pk-ai-key'), reqEl = pkAiEl('pk-ai-req');
+    if (keyEl) pkAiCfg.key = String(keyEl.value || '').trim();
+    if (reqEl) pkAiCfg.req = String(reqEl.value || '');
+    pkAiSave();
+    if (!pkAiCfg.key) { pkAiSetStatus('请先填 DeepSeek API Key（Key 只保存在本机浏览器）', true); if (keyEl) keyEl.focus(); return; }
+    if (!pkState.rows.length) { pkAiSetStatus('先点右上「📥 导入课表 (xlsx/csv)」导入离线课表', true); return; }
+    pkAi.running = true;
+    pkAi.abort = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const btn = pkAiEl('pk-ai-run'), ab = pkAiEl('pk-ai-abort');
+    if (btn) btn.disabled = true;
+    if (ab) { ab.style.display = ''; ab.disabled = false; }
+    pkAiSetStatus('⏳ 正在请求 DeepSeek（' + pkAiCfg.model + '）… 已发送 ' + pkState.rows.length + ' 个教学班，通常 10–60 秒');
+    try {
+      const messages = pkAiPrompt(pkAiCfg.req);
+      const content = await pkAiCall(messages, pkAiCfg, pkAi.abort ? pkAi.abort.signal : null);
+      const parsed = pkAiParseContent(content);
+      const res = pkAiApply(parsed);
+      if (!res.selectedIds.length) throw new Error('AI 没给出可用的课表（可能返回了空 picks）');
+      pkAiCommit(res);
+      pkAiShowResult(res);
+      pkAiSetStatus('✅ 已应用到课表：' + res.selectedIds.length + ' 条 · ' + (res.conflicts ? '仍有 ' + res.conflicts + ' 处冲突' : '无冲突') + ' · 改动 ' + res.changes.length + ' 项，自动修正 ' + res.repaired.length + ' 项');
+    } catch (e) {
+      pkAiSetStatus('❌ ' + (e && e.message ? e.message : e), true);
+    } finally {
+      pkAi.running = false;
+      if (btn) btn.disabled = false;
+      if (ab) ab.style.display = 'none';
+      pkAi.abort = null;
+    }
+  }
+
   function pkApi() {
     return {
       open: pkOpen, close: pkClose, importText: pkImportText, importFile: pkImportFile,
-      getState: function () { return { rows: pkState.rows.length, selected: pkState.selected.slice(), week: pkState.week, weekend: pkState.weekend, fileName: pkState.fileName }; },
+      importSelectedText: pkImportSelectedText, importSelectedFile: pkImportSelectedFile,
+      getState: function () { return { rows: pkState.rows.length, selected: pkState.selected.slice(), week: pkState.week, weekend: pkState.weekend, fileName: pkState.fileName, selName: pkState.selName }; },
       getSelectedRows: function () { return pkSelRows(); },
       toggle: pkToggle, remove: pkRemove, clear: pkClear,
       exportSel: pkExportSel, exportWeek: pkExportWeek, applyTargets: pkApplyTargets,
       setWeek: function (w) { pkState.week = (w === 'all' ? 'all' : (+w || 'all')); pkSave(); pkRenderTt(); },
       setWeekend: function (b) { pkState.weekend = !!b; pkSave(); pkRenderTt(); },
       setQuery: function (q) { pkState.q = String(q || ''); pkRenderList(); },
-      parseTime: pkParseTime, build: pkBuildTimetable, selectedCsv: pkSelectedCsv, weekCsv: pkWeekCsv
+      parseTime: pkParseTime, build: pkBuildTimetable, selectedCsv: pkSelectedCsv, weekCsv: pkWeekCsv,
+      ai: {
+        getConfig: function () { return JSON.parse(JSON.stringify(pkAiCfg)); },
+        setConfig: function (c) {
+          if (c) {
+            ['key', 'model', 'req'].forEach(function (k) { if (typeof c[k] === 'string') pkAiCfg[k] = c[k]; });
+            ['noearly', 'nolate', 'noweekend'].forEach(function (k) { if (k in c) pkAiCfg[k] = !!c[k]; });
+            pkAiSave();
+          }
+          return JSON.parse(JSON.stringify(pkAiCfg));
+        },
+        prompt: function (req) { return pkAiPrompt(req || ''); },
+        parse: pkAiParseContent, apply: pkAiApply, commit: pkAiCommit,
+        open: pkAiOpen, close: pkAiClose, run: pkAiRun
+      }
     };
   }
   window.__rxkAPI = window.__rxkAPI || {};
