@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         海大教务 · API 选课助手
 // @namespace    https://jxgl.hainanu.edu.cn/
-// @version      2.4.0
-// @description  一键选课 + 离线课表编排 + DeepSeek AI 排课 + 网络抖动模拟 + 备选自动降级
+// @version      2.5.0
+// @description  一键选课 + 离线课表编排 + DeepSeek AI 排课 + 网络抖动模拟 + 备选自动降级 + 备选课列表导入导出
 // @match        https://jxgl.hainanu.edu.cn/*
 // @match        http://jxgl.hainanu.edu.cn/*
 // @run-at       document-idle
@@ -14,7 +14,7 @@
   const STORE_KEY = 'rxk_api_v1';
   const REC_KEY = 'rxk_api_recs_v1';
   const RECORDING_KEY = 'rxk_api_rec_v1';
-  const VER = '2.4.0';
+  const VER = '2.5.0';
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function jitterRand() { const j = Math.max(0, Math.min(3000, +state.jitter || 0)); return j ? Math.floor(Math.random() * (j + 1)) : 0; }
@@ -981,35 +981,61 @@
     if (cur.length || row.length) { row.push(cur); rows.push(row); }
     return rows;
   }
-  function targetsFromCsv(text) {
-    const rows = parseCsv(text);
-    if (!rows.length) return [];
-    let idCol = -1, nameCol = -1;
-    const head = rows[0].map(function (s) { return String(s).trim(); });
-    head.forEach(function (h, i) {
-      if (/教学班\s*id|jx0404id|教学班ID/i.test(h)) idCol = i;
-      if (/课程名称|课程名|教学班名称|名称/i.test(h)) nameCol = i;
-    });
+  // 目标表 → 目标清单行：“主选ID 备选ID… 名称”，兼容“备选课列表”标准表（主选教学班ID / 备选教学班ID）与旧表（教学班ID）
+  function targetsFromRows(rows2d) {
     const out = [], seen = new Set();
-    const start = idCol >= 0 ? 1 : 0;
-    for (let r = start; r < rows.length; r++) {
-      const cells = rows[r];
-      let id = '', name = '';
-      if (idCol >= 0) {
-        const cell = String(cells[idCol] || '').trim();
-        const m = cell.match(ID_RE); if (m) id = m[0];
+    if (!Array.isArray(rows2d) || !rows2d.length) return out;
+    const norm = function (s) {
+      return String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g, '').replace(/（/g, '(').replace(/）/g, ')');
+    };
+    let hi = -1, idCol = -1, bkCol = -1, nameCol = -1;
+    for (let i = 0; i < Math.min(rows2d.length, 8); i++) {
+      const hs = (rows2d[i] || []).map(norm);
+      let c = -1, b = -1, n = -1;
+      hs.forEach(function (h, j) {
+        if (b < 0 && /备选/.test(h)) b = j;
+        else if (c < 0 && (/主选/.test(h) || /教学班id|jx0404id|教学班编号/.test(h))) c = j;
+        if (n < 0 && /课程名称|课程名|教学班名称/.test(h)) n = j;
+      });
+      if (c >= 0) { hi = i; idCol = c; bkCol = b; nameCol = n; break; }
+    }
+    const grab = function (s) {
+      const arr = []; const re = new RegExp(ID_RE.source, 'g'); let m;
+      while ((m = re.exec(String(s == null ? '' : s)))) if (arr.indexOf(m[0]) < 0) arr.push(m[0]);
+      return arr;
+    };
+    const start = hi >= 0 ? hi + 1 : 0;
+    for (let r = start; r < rows2d.length; r++) {
+      const cells = (rows2d[r] || []).map(function (c) { return String(c == null ? '' : c).trim(); });
+      if (!cells.length) continue;
+      let id = '';
+      const ids = [];
+      if (hi >= 0) {
+        const pm = grab(cells[idCol] || '');
+        if (!pm.length) continue;
+        id = pm[0];
+        ids.push(id);
+        if (bkCol >= 0 && bkCol !== idCol) ids.push.apply(ids, grab(cells[bkCol] || ''));
       } else {
-        const m = String(cells.join(' ')).match(ID_RE); if (m) id = m[0];
+        ids.push.apply(ids, grab(cells.join(' ')));
+        if (!ids.length) continue;
+        id = ids[0];
       }
-      if (!id || seen.has(id)) continue;
+      if (seen.has(id)) continue;
       seen.add(id);
-      if (nameCol >= 0) name = String(cells[nameCol] || '').trim();
+      let name = nameCol >= 0 ? (cells[nameCol] || '') : '';
       if (!name) {
-        for (const c of cells) { const s = String(c || '').trim(); if (s && !ID_RE.test(s) && /[\u4e00-\u9fa5]/.test(s)) { name = s; break; } }
+        for (const c of cells) { if (c && !new RegExp(ID_RE.source).test(c) && /[\u4e00-\u9fa5]/.test(c)) { name = c; break; } }
       }
-      out.push(id + (name ? ' ' + clip(name, 40) : ''));
+      const backups = [];
+      ids.forEach(function (x) { if (x !== id && backups.indexOf(x) < 0) backups.push(x); });
+      out.push([id].concat(backups.slice(0, 3)).concat(name ? [clip(name, 40)] : []).join(' '));
     }
     return out;
+  }
+
+  function targetsFromCsv(text) {
+    return targetsFromRows(parseCsv(String(text || '').replace(/^\uFEFF/, '')));
   }
 
   // ======================= 页面扫描 =======================
@@ -1903,7 +1929,17 @@
     '.pk-ai-chg:last-child{border-bottom:0}',
     '.pk-ai-warn{background:#fff7e6;border:1px solid #f5d08a;border-radius:6px;padding:5px 7px;margin-top:6px;color:#5c3d00;word-break:break-all}',
     '.pk-ai-bad{background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:5px 7px;margin-top:6px;color:#991b1b;word-break:break-all}',
-    '.pk-ai-notes{margin:4px 0 0 16px;padding:0}' 
+    '.pk-ai-notes{margin:4px 0 0 16px;padding:0}',
+    '#pk-bk-modal{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:2147483647;display:none;align-items:center;justify-content:center}',
+    '#pk-hbtns #pk-bk-btn{background:#0f766e;border-color:#0f766e;color:#fff;font-weight:700}',
+    '#pk-hbtns #pk-bk-btn:hover{background:#134e4a}',
+    '#pk-bk-text{width:100%;font:12px/1.5 inherit;border:1px solid #cbd5e1;border-radius:6px;padding:6px 8px;resize:vertical;color:#1f2937;background:#fff}',
+    '#pk-bk-list{margin-top:8px;font-size:12px}',
+    '.pk-bkr{padding:4px 0;border-bottom:1px dashed #e2e8f0;word-break:break-all}',
+    '.pk-bkr b{color:#0f172a}',
+    '.pk-bkid{color:#475569}',
+    '.pk-bkst{font-size:12px;color:#334155;margin-top:8px;white-space:pre-wrap}',
+    '.pk-bkst.pk-err{color:#b91c1c;font-weight:700}' 
   ].join('\n');
 
   function pkToast(msg) {
@@ -1932,6 +1968,7 @@
         '    <input type="file" id="pk-file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" style="display:none">',
         '    <button id="pk-import-sel-btn" title="导入已经选好的课表（CSV/XLSX，按教学班ID识别，只替换“我的方案”并画出课表）">📌 导入已选课表</button>',
         '    <input type="file" id="pk-sel-file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" style="display:none">',
+        '    <button id="pk-bk-btn" title="创建 / 导入备选课列表（主选 + 备选教学班ID 的标准表格）">📋 备选课列表</button>',
         '    <button id="pk-ai-btn" title="用 DeepSeek 按你的需求自动排课">🤖 AI 排课</button>',
         '    <button id="pk-apply">→ 应用到选课目标</button>',
         '    <button id="pk-exp-sel">⬇ 导出选课表</button>',
@@ -1971,6 +2008,8 @@
     const w = document.getElementById('pk-wrap');
     w.addEventListener('keydown', function (ev) {
       if (ev.key !== 'Escape') return;
+      const bm = document.getElementById('pk-bk-modal');
+      if (bm && bm.style.display !== 'none') { pkBkClose(); return; }
       const m = document.getElementById('pk-ai-modal');
       if (m && m.style.display !== 'none') { pkAiClose(); return; }
       pkClose();
@@ -1993,6 +2032,7 @@
       if (f) pkImportSelectedFile(f);
       this.value = '';
     });
+    document.getElementById('pk-bk-btn').onclick = function () { pkBkOpen(); };
     document.getElementById('pk-ai-btn').onclick = function () { pkAiOpen(); };
     document.getElementById('pk-apply').onclick = function () { pkApplyTargets(); };
     document.getElementById('pk-exp-sel').onclick = function () { pkExportSel(); };
@@ -2510,6 +2550,255 @@
     }
   }
 
+  // ======================= 备选课列表（标准格式：创建 / 导入，v2.5.0） =======================
+  const PK_BK_HEAD = ['序号', '课程名称', '课程编号', '分组/教师', '上课时间', '主选教学班ID', '备选教学班ID', '备注'];
+
+  function pkBackupCsv(selRows) {
+    const rows = [PK_BK_HEAD.slice()];
+    pkSortRows(selRows || []).forEach(function (r, i) {
+      const bk = (pkState.backups[pkCourseKey(r)] || []).filter(function (x) { return x !== r.id; });
+      rows.push([String(i + 1), r.kcmc || '', r.kch || '', [r.fzmc, r.js].filter(Boolean).join(' '), r.sksj || '', r.id, bk.join('|'), '']);
+    });
+    return pkToCsv(rows);
+  }
+
+  function pkParseBackupRows(rows2d) {
+    const res = { entries: [], error: '', notes: [] };
+    if (!Array.isArray(rows2d) || !rows2d.length) { res.error = '空表'; return res; }
+    let hi = -1, head = [], idCol = -1, bkCol = -1;
+    for (let i = 0; i < Math.min(rows2d.length, 8); i++) {
+      const hs = (rows2d[i] || []).map(pkNormHeader);
+      let c = -1, b = -1;
+      hs.forEach(function (h, j) {
+        if (b < 0 && /备选/.test(h)) b = j;
+        else if (c < 0 && (/主选/.test(h) || /教学班id|jx0404id/.test(h) || /教学班编号/.test(h))) c = j;
+      });
+      if (c >= 0) { hi = i; head = hs; idCol = c; bkCol = b; break; }
+    }
+    if (hi < 0) { res.error = '没找到表头“主选教学班ID”（或旧列名“教学班ID”）'; return res; }
+    const ci = {
+      kcmc: pkColIndex(head, ['课程名称', '课程名', '教学班名称']),
+      kch: pkColIndex(head, ['课程编号', '课程代码']),
+      fj: pkColIndex(head, ['分组/教师', '分组教师']),
+      sksj: pkColIndex(head, ['上课时间']),
+      js: pkColIndex(head, ['上课教师', '任课教师', '教师']),
+      fzmc: pkColIndex(head, ['分组名']),
+      xf: pkColIndex(head, ['学分']),
+      kcxz: pkColIndex(head, ['课程性质']),
+      jx02: pkColIndex(head, ['jx02id', '教学班模块id'])
+    };
+    if (ci.js === ci.fj) ci.js = -1; // “分组/教师”列不能被松散匹配当成教师列
+    const get = function (cells, c) { return c >= 0 ? String(cells[c] == null ? '' : cells[c]).trim() : ''; };
+    const idRe1 = /(?:^|[^0-9])(20\d{13,19})(?:[^0-9]|$)/;
+    for (let r = hi + 1; r < rows2d.length; r++) {
+      const cells = rows2d[r] || [];
+      const pm = String(cells[idCol] == null ? '' : cells[idCol]).match(idRe1);
+      if (!pm) continue;
+      const primary = pm[1];
+      const bks = [];
+      if (bkCol >= 0) {
+        const re = new RegExp(ID_RE.source, 'g'); let m;
+        while ((m = re.exec(String(cells[bkCol] == null ? '' : cells[bkCol])))) {
+          if (m[0] !== primary && bks.indexOf(m[0]) < 0) bks.push(m[0]);
+        }
+      }
+      if (bks.length > 3) { bks.length = 3; res.notes.push(primary + ' 的备选超过 3 个，只取前 3 个'); }
+      res.entries.push({
+        primary: primary, backups: bks, kcmc: get(cells, ci.kcmc), kch: get(cells, ci.kch),
+        fj: get(cells, ci.fj), sksj: get(cells, ci.sksj), js: get(cells, ci.js), fzmc: get(cells, ci.fzmc),
+        xf: get(cells, ci.xf), kcxz: get(cells, ci.kcxz), jx02: get(cells, ci.jx02)
+      });
+    }
+    if (!res.entries.length) res.error = '表里没有可用的主选教学班ID（主选列为空）';
+    return res;
+  }
+
+  function pkImportBackupRows(rows2d, name) {
+    const parsed = pkParseBackupRows(rows2d);
+    if (parsed.error) { pkToast('备选课列表：' + parsed.error); pkBkSetStatus('✗ ' + parsed.error, true); return { ok: false, error: parsed.error }; }
+    const map = pkRowMap();
+    const synth = [];
+    parsed.entries.forEach(function (e) {
+      if (map[e.primary]) return;
+      let js = e.js, fzmc = e.fzmc;
+      if (e.fj) {
+        const toks = e.fj.split(/\s+/).filter(Boolean);
+        if (toks.length >= 2) { if (!js) js = toks[toks.length - 1]; if (!fzmc) fzmc = toks.slice(0, -1).join(' '); }
+        else if (!fzmc) fzmc = e.fj;
+      }
+      const row = { id: e.primary, jx02: e.jx02, kcmc: e.kcmc || '（未知课程）', kch: e.kch, kcxz: e.kcxz, xf: e.xf, js: js, fzmc: fzmc, sksj: e.sksj, skdd: '' };
+      map[e.primary] = row; synth.push(row);
+    });
+    const chosen = [], seenKey = {}, nextBk = {};
+    let dup = 0, missBk = 0, wrongBk = 0, noTime = 0;
+    parsed.entries.forEach(function (e) {
+      const row = map[e.primary];
+      if (!row) return;
+      const key = pkCourseKey(row);
+      if (seenKey[key]) { dup++; return; }
+      seenKey[key] = 1;
+      chosen.push(e.primary);
+      const list = [];
+      e.backups.forEach(function (bid) {
+        let br = map[bid];
+        if (!br && row.kcmc && row.kcmc !== '（未知课程）') {
+          br = { id: bid, jx02: '', kcmc: row.kcmc, kch: row.kch, kcxz: row.kcxz, xf: row.xf, js: '', fzmc: '', sksj: '', skdd: '' };
+          map[bid] = br; synth.push(br);
+        }
+        if (!br) { missBk++; return; }
+        if (pkCourseKey(br) !== key) { wrongBk++; return; }
+        if (bid === e.primary || list.indexOf(bid) >= 0 || chosen.indexOf(bid) >= 0) return;
+        list.push(bid);
+      });
+      if (list.length) nextBk[key] = list.slice(0, 3);
+    });
+    if (!chosen.length) { pkToast('备选课列表里的主选教学班ID都不在当前课表里'); return { ok: false, error: '没有可用的主选教学班ID' }; }
+    if (chosen.length > 40) { pkToast('看起来像整份课表而不是“备选课列表”'); return { ok: false, error: '课程太多' }; }
+    synth.forEach(function (row) { if (!pkState.rows.some(function (x) { return x.id === row.id; })) pkState.rows.push(row); });
+    pkState.selected = chosen;
+    pkState.selName = name || '';
+    pkState.backups = nextBk;
+    pkSave(); pkRenderAll();
+    chosen.forEach(function (id) { const rr = map[id]; if (rr && !pkParseTime(rr.sksj).length) noTime++; });
+    let nb = 0; Object.keys(nextBk).forEach(function (k) { nb += nextBk[k].length; });
+    let msg = '已导入备选课列表：' + chosen.length + ' 门，' + nb + ' 个备选';
+    if (dup) msg += '；忽略 ' + dup + ' 门同课程重复';
+    if (wrongBk) msg += '；跳过 ' + wrongBk + ' 个不同课程的备选';
+    if (missBk) msg += '；' + missBk + ' 个备选不在目录且已跳过';
+    if (noTime) msg += '；' + noTime + ' 门无上课时间';
+    if (parsed.notes.length) msg += '；' + parsed.notes[0];
+    pkToast(msg);
+    pkBkSetStatus('✅ ' + msg, false);
+    return { ok: true, count: chosen.length, backups: nb, skipped: wrongBk + missBk, dup: dup, noTime: noTime };
+  }
+
+  function pkImportBackupText(text, name) {
+    let rows2d;
+    try { rows2d = parseCsv(String(text || '').replace(/^\uFEFF/, '')); }
+    catch (e) { pkToast('CSV 解析失败：' + (e && e.message ? e.message : e)); return { ok: false, error: String(e) }; }
+    return pkImportBackupRows(rows2d, name || '');
+  }
+
+  async function pkImportBackupFile(file) {
+    if (!file) return { ok: false, error: 'no file' };
+    const name = file.name || '备选课列表';
+    try {
+      if (/\.xlsx$/i.test(name)) {
+        const sheets = await pkXlsxRawSheets(await file.arrayBuffer());
+        let pick = null;
+        for (let i = 0; i < sheets.length; i++) {
+          if (!pkParseBackupRows(sheets[i].rows2d).error) { pick = sheets[i]; break; }
+        }
+        if (!pick) { pkToast('备选课列表 xlsx 里没找到“主选教学班ID / 备选教学班ID”表头'); pkBkSetStatus('✗ 没找到表头“主选教学班ID / 备选教学班ID”', true); return { ok: false, error: '没有表头' }; }
+        return pkImportBackupRows(pick.rows2d, name + (pick.name ? ' · ' + pick.name : ''));
+      }
+      const buf = await file.arrayBuffer();
+      return pkImportBackupText(pkDecodeBytes(new Uint8Array(buf)), name);
+    } catch (e) {
+      pkToast('导入备选课列表失败：' + (e && e.message ? e.message : e));
+      return { ok: false, error: String(e && e.message ? e.message : e) };
+    }
+  }
+
+  function pkExportBackups() {
+    const sel = pkSelRows();
+    if (!sel.length) { pkToast('还没选课：先从左边把课程「加入」'); return; }
+    pkDownload('备选课列表_' + pkStamp() + '.csv', pkBackupCsv(sel));
+    pkToast('已导出备选课列表（' + sel.length + ' 门）');
+    try { pkBkRender(); } catch (e) {}
+  }
+
+  function pkBkEl(id) { return document.getElementById(id); }
+
+  function pkBkSetStatus(t, err) {
+    const el = pkBkEl('pk-bk-status');
+    if (!el) return;
+    el.textContent = t || '';
+    el.className = 'pk-bkst' + (err ? ' pk-err' : '');
+  }
+
+  function pkBkEnsureDom() {
+    if (pkBkEl('pk-bk-modal')) return;
+    const wrap = document.getElementById('pk-wrap');
+    if (!wrap) return;
+    const d = document.createElement('div');
+    d.id = 'pk-bk-modal';
+    d.innerHTML = [
+      '<div class="pk-ai-box">',
+      '  <div class="pk-ai-head"><b>📋 备选课列表（创建 / 导入）</b><button id="pk-bk-x">✕</button></div>',
+      '  <div class="pk-ai-body">',
+      '    <div class="pk-tip">标准表头：<b>课程名称</b>、<b>主选教学班ID</b>、<b>备选教学班ID</b>（多个按尝试顺序用 <b>|</b> 分隔，最多 3 个）；可选列：序号、课程编号、分组/教师、上课时间、备注。旧列名“教学班ID”也当作主选；详细说明见 README「备选课列表标准格式」。</div>',
+      '    <div class="pk-ai-row" style="margin-top:8px">',
+      '      <button id="pk-bk-export">⬇ 导出当前方案为 CSV（标准格式）</button>',
+      '      <button id="pk-bk-import-btn">⬆ 导入备选课列表（CSV / XLSX）</button>',
+      '      <input type="file" id="pk-bk-file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" style="display:none">',
+      '    </div>',
+      '    <label class="pk-ai-l">或粘贴表格文本（第一行必须是表头，逗号分隔）</label>',
+      '    <textarea id="pk-bk-text" rows="4" spellcheck="false"></textarea>',
+      '    <div class="pk-ai-row" style="margin-top:6px"><button id="pk-bk-paste-go">解析并导入粘贴内容</button><button id="pk-bk-clear-text">清空文本</button></div>',
+      '    <div id="pk-bk-status" class="pk-bkst"></div>',
+      '    <div id="pk-bk-list"></div>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+    wrap.appendChild(d);
+    pkBkBind();
+  }
+
+  function pkBkRender() {
+    const box = pkBkEl('pk-bk-list');
+    if (!box) return;
+    const sel = pkSelRows();
+    if (!sel.length) {
+      box.innerHTML = '<div class="pk-tip">我的方案：空。先在左边的课程列表里「加入」课程，或在上面导入 / 粘贴备选课列表。</div>';
+      return;
+    }
+    let nb = 0, h = '';
+    pkSortRows(sel).forEach(function (r) {
+      const key = pkCourseKey(r);
+      const bk = (pkState.backups[key] || []).filter(function (x) { return x !== r.id; });
+      nb += bk.length;
+      h += '<div class="pk-bkr"><b>' + esc(r.kcmc) + '</b> <span class="pk-bkid">主选 ' + esc(r.id) + (r.fzmc ? ' · ' + esc(r.fzmc) : '') + (r.js ? ' · ' + esc(r.js) : '') + '</span>';
+      h += '<br><span class="pk-bkid">备选：' + (bk.length ? bk.map(function (x) { return esc(x); }).join(' → ') : '（无）') + '</span></div>';
+    });
+    box.innerHTML = '<div class="pk-bkst">当前方案：' + sel.length + ' 条 · ' + nb + ' 个备选（导出的 CSV 就是标准格式，发给别人可直接导入）</div>' + h;
+  }
+
+  function pkBkBind() {
+    const on = function (id, ev, fn) { const el = pkBkEl(id); if (el) el.addEventListener(ev, fn); };
+    on('pk-bk-x', 'click', function () { pkBkClose(); });
+    on('pk-bk-modal', 'click', function (ev) { if (ev.target === this) pkBkClose(); });
+    on('pk-bk-export', 'click', function () { pkExportBackups(); });
+    on('pk-bk-import-btn', 'click', function () { const f = pkBkEl('pk-bk-file'); if (f) f.click(); });
+    on('pk-bk-file', 'change', async function () {
+      const f = this.files && this.files[0];
+      if (f) await pkImportBackupFile(f);
+      this.value = '';
+      try { pkBkRender(); } catch (e) {}
+    });
+    on('pk-bk-paste-go', 'click', function () {
+      const ta = pkBkEl('pk-bk-text');
+      const t = ta ? ta.value : '';
+      if (!String(t || '').trim()) { pkBkSetStatus('先把表格文本粘贴到上面的框里（第一行要表头）', true); return; }
+      const res = pkImportBackupText(t, '粘贴文本');
+      if (res && res.ok) { try { pkBkRender(); } catch (e) {} if (ta) ta.value = ''; }
+    });
+    on('pk-bk-clear-text', 'click', function () { const ta = pkBkEl('pk-bk-text'); if (ta) ta.value = ''; pkBkSetStatus(''); });
+  }
+
+  function pkBkOpen() {
+    pkBkEnsureDom();
+    const m = pkBkEl('pk-bk-modal');
+    if (m) m.style.display = 'flex';
+    pkBkSetStatus('导入会替换「我的方案」和全部备选；导出会按当前方案生成标准 CSV。');
+    pkBkRender();
+  }
+  function pkBkClose() {
+    const m = pkBkEl('pk-bk-modal');
+    if (m) m.style.display = 'none';
+  }
+  // ======================= 备选课列表 · 结束 =======================
+
   async function pkImportFile(file) {
     if (!file) return;
     const name = file.name || '课表';
@@ -2978,6 +3267,9 @@
       getSelectedRows: function () { return pkSelRows(); },
       toggle: pkToggle, remove: pkRemove, clear: pkClear, addBackup: pkAddBackup, removeBackup: pkRemoveBackup,
       exportSel: pkExportSel, exportWeek: pkExportWeek, applyTargets: pkApplyTargets,
+      exportBackups: pkExportBackups, backupCsv: function () { if (!pkState.loaded) pkLoad(); return pkBackupCsv(pkSelRows()); },
+      importBackupText: pkImportBackupText, importBackupRows: pkImportBackupRows, importBackupFile: pkImportBackupFile,
+      parseBackupRows: pkParseBackupRows, openBackups: pkBkOpen,
       setWeek: function (w) { pkState.week = (w === 'all' ? 'all' : (+w || 'all')); pkSave(); pkRenderTt(); },
       setWeekend: function (b) { pkState.weekend = !!b; pkSave(); pkRenderTt(); },
       setQuery: function (q) { pkState.q = String(q || ''); pkRenderList(); },
@@ -3105,11 +3397,12 @@
       '      <button id="rxk-api-ppset">手动设翻页参数</button>',
       '    </div>',
       '    <details class="rxk-det">',
-      '      <summary>目标清单（教学班ID，每行一个，可带名称）</summary>',
+      '      <summary>目标清单（每行：主选ID 备选ID… 名称；可导入“备选课列表”CSV/XLSX）</summary>',
       '      <textarea id="rxk-api-targets" spellcheck="false"></textarea>',
       '      <div class="rxk-row">',
-      '        <input type="file" id="rxk-api-file" accept=".csv,text/csv">',
-      '        <button id="rxk-api-default">恢复默认</button>',
+        '        <input type="file" id="rxk-api-file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">',
+        '        <button id="rxk-api-default">恢复默认</button>',
+        '        <button id="rxk-api-bkexport" title="把当前目标清单导出为“备选课列表”标准格式 CSV">导出备选课列表</button>',
       '      </div>',
       '    </details>',
       '    <div class="rxk-row">',
@@ -3201,18 +3494,36 @@
     };
     $('rxk-api-file').onchange = async function (ev) {
       const f = ev.target.files && ev.target.files[0]; if (!f) return;
-      let text = '';
-      try { text = await f.text(); } catch (e) { return log('读取 CSV 失败：' + e); }
-      const lines = targetsFromCsv(text);
-      if (!lines.length) return log('CSV 里没找到教学班ID（列名“教学班ID”或包含 14~18 位数字的列）');
-      $('rxk-api-targets').value = lines.join('\n');
-      state.targetsText = lines.join('\n'); saveState();
-      log('已导入 ' + lines.length + ' 个目标');
+      let lines = [];
+      try {
+        if (/\.xlsx$/i.test(f.name || '')) {
+          const sheets = await pkXlsxRawSheets(await f.arrayBuffer());
+          for (let i = 0; i < sheets.length; i++) {
+            const ls = targetsFromRows(sheets[i].rows2d);
+            if (ls.length) { lines = ls; break; }
+          }
+        } else {
+          lines = targetsFromRows(parseCsv(pkDecodeBytes(new Uint8Array(await f.arrayBuffer()))));
+        }
+      } catch (e) { ev.target.value = ''; return log('读取目标表格失败：' + (e && e.message ? e.message : e)); }
       ev.target.value = '';
+      if (!lines.length) return log('表里没找到教学班ID（需要“主选教学班ID / 教学班ID”列；“备选教学班ID”列多个用 | 分隔）');
+      const nBk = lines.reduce(function (n, l) { return n + Math.max(0, (l.match(/20\d{13,19}/g) || []).length - 1); }, 0);
+      $('rxk-api-targets').value = lines.join('\n');
+      state.targetsText = lines.join('\n'); state.plan = null; saveState();
+      log('已导入 ' + lines.length + ' 个目标' + (nBk ? '（含 ' + nBk + ' 个备选）' : ''));
+    };
+    $('rxk-api-bkexport').onclick = function () {
+      const ts = parseTargetsText($('rxk-api-targets').value || state.targetsText || '');
+      if (!ts.length) return log('清单为空');
+      const rows = [['序号', '课程名称', '课程编号', '分组/教师', '上课时间', '主选教学班ID', '备选教学班ID', '备注']];
+      ts.forEach(function (t, i) { rows.push([String(i + 1), t.name || '', '', '', '', t.id, (t.backups || []).join('|'), '']); });
+      pkDownload('备选课列表_' + pkStamp() + '.csv', pkToCsv(rows));
+      log('已导出备选课列表 CSV（' + ts.length + ' 门）到下载目录');
     };
     $('rxk-api-default').onclick = function () {
       const t = DEFAULT_TARGETS.map(function (x) { return x.join(' '); }).join('\n');
-      $('rxk-api-targets').value = t; state.targetsText = t; saveState(); log('已恢复默认清单（12 个）');
+      $('rxk-api-targets').value = t; state.targetsText = t; state.plan = null; saveState(); log('已恢复默认清单（12 个）');
     };
     $('rxk-api-int').onchange = function () { state.interval = Math.min(5000, Math.max(0, +this.value || 0)); saveState(); };
     $('rxk-api-jitter').onchange = function () { state.jitter = Math.min(3000, Math.max(0, +this.value || 0)); saveState(); };
@@ -3243,7 +3554,7 @@
       });
       copyText(diag).then(function () { log('诊断已复制到剪贴板（把内容发给分享脚本的人）'); }).catch(function (e) { log('复制失败：' + e); });
     };
-    $('rxk-api-targets').onchange = function () { state.targetsText = this.value; saveState(); };
+    $('rxk-api-targets').onchange = function () { state.targetsText = this.value; state.plan = null; saveState(); };
     $('rxk-api-ppset').onclick = function () {
       if (!state.listTemplate) return log('先选一条列表请求并“设为列表模板”，再设翻页参数');
       const name = ($('rxk-api-pp').value || '').trim();
