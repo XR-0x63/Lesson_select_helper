@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         海大教务 · API 选课助手
 // @namespace    https://jxgl.hainanu.edu.cn/
-// @version      2.5.0
+// @version      2.5.1
 // @description  一键选课 + 离线课表编排 + DeepSeek AI 排课 + 网络抖动模拟 + 备选自动降级 + 备选课列表导入导出
 // @match        https://jxgl.hainanu.edu.cn/*
 // @match        http://jxgl.hainanu.edu.cn/*
@@ -14,7 +14,7 @@
   const STORE_KEY = 'rxk_api_v1';
   const REC_KEY = 'rxk_api_recs_v1';
   const RECORDING_KEY = 'rxk_api_rec_v1';
-  const VER = '2.5.0';
+  const VER = '2.5.1';
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function jitterRand() { const j = Math.max(0, Math.min(3000, +state.jitter || 0)); return j ? Math.floor(Math.random() * (j + 1)) : 0; }
@@ -129,6 +129,11 @@
   }, (IS_TOP ? loadJson(localStorage, STORE_KEY) : null) || {});
   state.busy = false; state.abort = false; state.lastCounts = null;
   if (!state.rowCache || typeof state.rowCache !== 'object') state.rowCache = {};
+  // v2.5.1：旧版“填入正方默认模板”是 POST /xsxk/xsxk（其它学校格式，不是海大接口）——自动清掉，换回海大 GET bxxkOper 模板
+  if (IS_TOP && state.template && state.template.guess && /\/xsxk\/xsxk(\?|$)/.test(state.template.url || '')) {
+    state.template = null;
+    try { saveState(); } catch (e) {}
+  }
 
   function listParamSuspicious() {
     const pp = state.pageParam, lt = state.listTemplate;
@@ -336,7 +341,23 @@
     return null;
   }
 
+  function extractKcidCfbs(r) {
+    const out = { kcid: '', cfbs: '' };
+    let s = '';
+    try { s = JSON.stringify(r || {}); } catch (e) { return out; }
+    s = s.replace(/&amp;/g, '&').replace(/\\u0026/g, '&');
+    const m = s.match(/[?&](?:amp;)?kcid=([A-Fa-f0-9]{8,})/);
+    if (m) out.kcid = m[1];
+    const m2 = s.match(/[?&](?:amp;)?cfbs=([^&"\\]+)/);
+    if (m2) out.cfbs = m2[1];
+    return out;
+  }
+
   function normRow(r, id) {
+    const extra = extractKcidCfbs(r);
+    const kcid0 = (r.kcid == null ? '' : String(r.kcid)) || extra.kcid;
+    let cfbs0 = (r.cfbs === undefined ? null : r.cfbs);
+    if ((cfbs0 === null || cfbs0 === undefined || cfbs0 === '') && extra.cfbs !== '') cfbs0 = extra.cfbs;
     return {
       id: id,
       kch: r.kch == null ? '' : String(r.kch),
@@ -348,8 +369,8 @@
       skdd: r.skdd == null ? '' : String(r.skdd),
       syrs: r.syrs == null ? '' : String(r.syrs),
       xkrs: r.xkrs == null ? '' : String(r.xkrs),
-      kcid: r.kcid == null ? '' : String(r.kcid),
-      cfbs: (r.cfbs === undefined ? null : r.cfbs)
+      kcid: kcid0,
+      cfbs: cfbs0
     };
   }
 
@@ -3484,13 +3505,13 @@
     };
     $('rxk-api-guess').onclick = function () {
       setSelectTemplate({
-        method: 'POST',
-        url: location.origin + '/jsxsd/xsxk/xsxk',
-        body: 'jx0404id={{ID}}&xkzy=1',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+        method: 'GET',
+        url: location.origin + '/jsxsd/xsxkkc/bxxkOper?kcid={{KCID}}&cfbs={{CFBS}}&jx0404id={{ID}}&xkzy=&trjf=',
+        body: '',
+        headers: { 'Accept': '*/*', 'X-Requested-With': 'XMLHttpRequest' },
         origId: '', savedAt: Date.now(), guess: true
       }, false);
-      log('已填入正方常见默认模板（猜测）：先用“试选第 1 个”验证，或改为你录制到的真实模板');
+      log('已填入海大 bxxkOper 默认模板（GET，kcid/cfbs 从扫描到的列表行自动取）；建议先用“试选第 1 个”验证');
     };
     $('rxk-api-file').onchange = async function (ev) {
       const f = ev.target.files && ev.target.files[0]; if (!f) return;
@@ -3547,10 +3568,16 @@
     $('rxk-api-stop').onclick = function () { state.abort = true; log('收到停止指令…'); };
     $('rxk-api-csv').onclick = function () { downloadCsv(); };
     $('rxk-api-diag').onclick = function () {
+      const firstRow = Object.keys(SCAN_ROWS || {})[0];
+      const logEl = $('rxk-api-log');
       const diag = JSON.stringify({
         ver: VER, url: location.href, recording: H.recording, jitter: state.jitter,
         template: state.template, listTemplate: state.listTemplate, pageParam: state.pageParam,
-        recs: H.recs.map(function (r) { return { m: r.method, u: clip(r.url, 300), b: clip(r.body, 300), s: r.status, r: clip(r.resp, 300) }; })
+        scanned: Object.keys(SCAN_ROWS || {}).length,
+        plan: (state.plan || []).map(function (it) { return { id: it.id, name: it.name, done: !!it.done, status: it.status || '', msg: it.msg || '' }; }),
+        rowSample: firstRow ? SCAN_ROWS[firstRow] : null,
+        recs: H.recs.map(function (r) { return { m: r.method, u: clip(r.url, 300), b: clip(r.body, 300), s: r.status, r: clip(r.resp, 300) }; }),
+        logs: logEl ? String(logEl.textContent || '').split('\n').slice(-40) : []
       });
       copyText(diag).then(function () { log('诊断已复制到剪贴板（把内容发给分享脚本的人）'); }).catch(function (e) { log('复制失败：' + e); });
     };
